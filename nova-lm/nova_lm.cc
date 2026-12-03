@@ -127,6 +127,8 @@
 #include <unordered_map>
 
 #include "tree_lm.h"
+#include "mixed_tokenizer.h"
+#include "nova_context_helpers.h"
 
 namespace nova_lm {
 
@@ -240,6 +242,9 @@ static vector<size_t> syllable_lens(const string &key) {
 // Model shared by all sessions --------------------------------------------
 
 struct Model {
+  explicit Model(const string &path) : tok(path), mixed_bpe(tok.has_bpe()) {}
+  MixedTokenizer tok;
+  bool mixed_bpe;
   TreeLM lm;
   std::unordered_map<char32_t, int> vocab;  // single-character tokens
   int cls = 101, unk = 100;
@@ -335,7 +340,7 @@ static bool g_loaded_ent = false;  // the wish g_loaded_from was loaded with
 
 static std::shared_ptr<Model> load_model(const string &model_path, const string &charmap_path, const string &rare_path,
                                          const string &lexicon_path, int threads, int cap, bool want_ent) {
-  auto m = std::make_shared<Model>();
+  auto m = std::make_shared<Model>(model_path);
   string line;
   if (!lexicon_path.empty()) {
     std::ifstream lex_in(lexicon_path);
@@ -377,6 +382,8 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
     else if (toks[i] == "[UNK]") m->unk = i;
     else if (t.size() == 1) m->vocab.emplace(t[0], i);
   }
+  m->cls = context_helpers::root_token(m->tok, m->lm.arch() == "llama");
+  if (m->unk < 0 || m->unk >= (int)toks.size()) return nullptr;
   std::ifstream in(charmap_path);
   while (std::getline(in, line)) {
     auto tab = line.find('\t');
@@ -404,9 +411,17 @@ static std::shared_ptr<Model> model(const string &model_path, const string &char
   g_loaded_ent = want_ent;
   std::thread([=] {
     auto t0 = std::chrono::steady_clock::now();
-    auto m = load_model(model_path, charmap_path, rare_path, lexicon_path, threads, 2048, want_ent);
+    std::shared_ptr<Model> m;
+    try {
+      m = load_model(model_path, charmap_path, rare_path, lexicon_path, threads, 2048, want_ent);
+    } catch (const std::exception &e) {
+      log_line(string("load FAILED ") + e.what());
+    }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    log_line(string(m ? "load ok " : "load FAILED ") + model_path + " " + std::to_string((int)ms) + "ms");
+    log_line(string(m ? "load ok " : "load FAILED ") + model_path + " " + std::to_string((int)ms) + "ms" +
+             (m ? " arch=" + m->lm.arch() + " quant=" + m->lm.main_quant_type_name() +
+                  " mixed=" + std::to_string(m->mixed_bpe) + " root=" + std::to_string(m->cls) +
+                  " ent=" + std::to_string(m->lm.has_ent()) + " seg=" + std::to_string(m->lm.has_seg()) : ""));
     std::lock_guard<std::mutex> lock(g_mutex);
     if (m || !g_model) g_model = m;  // a failed reload keeps the model that works
     g_loading = false;
@@ -497,14 +512,22 @@ class NovaLmFilter : public rime::Filter {
       u32string dropped;
       for (size_t i = 0; i < text.size(); i++) {
         char32_t c = text[i];
-        if (c == U' ' || c == U'\t' || c == U'\n') continue;
         if (drop[i]) {
           dropped.push_back(c);
           continue;
         }
         history_.push_back(c);
       }
-      if (history_.size() > 256) history_.erase(0, history_.size() - 256);
+      history_ = context_helpers::normalize_history(history_);
+      // Retain upstream's 256 non-space characters, plus mixed-text separators.
+      // prepare() handles the word boundary for mixed models only.
+      size_t keep_from = history_.size(), kept = 0;
+      while (keep_from && kept < 256)
+        if (history_[--keep_from] != U' ') ++kept;
+      if (keep_from)
+        history_clipped_word_ = context_helpers::ascii_word(history_[keep_from - 1]) &&
+                                context_helpers::ascii_word(history_[keep_from]);
+      history_.erase(0, keep_from);
       last_commit_time_ = history_.empty() ? std::chrono::steady_clock::time_point{} : now;
       if (log_on()) {
         size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
@@ -549,9 +572,8 @@ class NovaLmFilter : public rime::Filter {
     if (debug_) {  // tests set the left context directly
       string forced = ctx->get_property("nova_lm_history");
       if (!forced.empty()) {
-        history_.clear();
-        for (char32_t c : decode(forced == "-" ? "" : forced))
-          if (c != U' ' && c != U'\t' && c != U'\n' && c != U'\u3000') history_.push_back(c);
+        history_ = context_helpers::normalize_history(decode(forced == "-" ? "" : forced));
+        history_clipped_word_ = false;
         last_commit_time_ = history_.empty() ? std::chrono::steady_clock::time_point{} : t0;
         ctx->set_property("nova_lm_history", "");
         history_changed = true;
@@ -759,7 +781,7 @@ class NovaLmFilter : public rime::Filter {
   }
 
   int token(const Model &m, char32_t c) const {
-    if (c >= U'A' && c <= U'Z') c += 32;  // the BERT tokenizer lowercases
+    if (!m.mixed_bpe && c >= U'A' && c <= U'Z') c += 32;  // legacy BERT lowercases
     auto it = m.vocab.find(c);
     return it == m.vocab.end() ? m.unk : it->second;
   }
@@ -792,15 +814,25 @@ class NovaLmFilter : public rime::Filter {
     return true;
   }
 
-  // Put [CLS] + the last context characters in the KV cache, unless they are already there.
+  // Valid root + trailing context; reserve 128 positions for candidate continuations.
   void prepare(Model &m) {
     vector<int> want{m.cls};
-    size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
-    for (size_t i = from; i < history_.size(); i++) want.push_back(token(m, history_[i]));
+    size_t chars = (size_t)std::max(0, context_chars_);
+    size_t budget = (size_t)std::max(0, std::min(m.lm.max_pos(), 2048) - 129);
+    if (m.mixed_bpe) {
+      auto ids = context_helpers::context_tokens(m.tok, history_, chars, budget, history_clipped_word_);
+      want.insert(want.end(), ids.begin(), ids.end());
+    } else {
+      auto text = context_helpers::trailing_history(history_, std::min(chars, budget), false);
+      for (char32_t c : text) want.push_back(token(m, c));
+    }
     if (m.owner == this && want == context_) return;
     m.lm.truncate(0);
     int parent = -1;
-    for (int t : want) parent = m.lm.add(parent, t);
+    for (int t : want) {
+      parent = m.lm.add(parent, t);
+      if (parent < 0) throw std::runtime_error("context exceeds model capacity");
+    }
     m.lm.flush();
     m.owner = this;
     context_ = want;
@@ -810,6 +842,7 @@ class NovaLmFilter : public rime::Filter {
 
   void reset_tree() {
     prefixes_.clear();
+    token_prefixes_.clear();
     beams_.assign(1, {{U"", 0.f}});
     beam_keys_.clear();
   }
@@ -819,6 +852,11 @@ class NovaLmFilter : public rime::Filter {
     if (prefix.empty()) return tail_;
     auto it = prefixes_.find(prefix);
     if (it != prefixes_.end()) return it->second;
+    if (m.mixed_bpe) {
+      int id = token_prefixes_.add(m.lm, tail_, context_helpers::candidate_tokens(m.tok, prefix));
+      if (id >= 0) prefixes_.emplace(prefix, id);
+      return id;
+    }
     int parent = node(m, prefix.substr(0, prefix.size() - 1));
     if (parent < 0) return -1;
     int id = m.lm.add(parent, token(m, prefix.back()));
@@ -845,6 +883,24 @@ class NovaLmFilter : public rime::Filter {
   // of the score, which GPT-2 alone does not see. Characters with one reading get 0.
   float score(Model &m, const u32string &s, const u32string *words = nullptr, const vector<string> *keys = nullptr) {
     float total = 0;
+    if (m.mixed_bpe) {
+      int parent = tail_;
+      for (const auto &p : context_helpers::candidate_tokens(m.tok, s)) {
+        if (parent < 0) return -INFINITY;
+        float lp = m.lm.logp(parent, p.token);
+        // Reading penalties still refer to a single Chinese character's code.
+        size_t k = p.begin;
+        bool han = p.end == k + 1 && is_han(s[k]);
+        bool in_word = words && k < words->size() && (*words)[k] == s[k];
+        bool typed = han && keys && k < keys->size() && !in_word && (*keys)[k].size() == 2;
+        bool unseen = han && p.token == m.unk && !in_word;
+        bool rare = typed && m.is_rare((*keys)[k], s[k]);
+        total += unseen || rare ? std::min(lp, kUnseen) : lp;
+        if (typed) total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
+        parent = token_prefixes_.child(parent, p.token);
+      }
+      return total;
+    }
     for (size_t k = 0; k < s.size(); k++) {
       int tok = token(m, s[k]);
       float lp = m.lm.logp(node(m, s.substr(0, k)), tok);
@@ -879,9 +935,12 @@ class NovaLmFilter : public rime::Filter {
       fixes.push_back({p[0] + "\x1f\x1f" + p[2] + "\x1f" + p[3] + "\x1f" + p[4], kTypoCost(p[5][0])});
     }
     auto add = [&] {
-      for (const auto &s : sentences)
-        for (size_t k = 0; k < s.size(); k++)
+      for (const auto &s : sentences) {
+        if (m.mixed_bpe) {
+          if (node(m, s) < 0) return false;
+        } else for (size_t k = 0; k < s.size(); k++)
           if (node(m, s.substr(0, k)) < 0) return false;
+      }
       return true;
     };
     if (!add()) {  // tree full: keep the context, start the prefixes over
@@ -914,9 +973,12 @@ class NovaLmFilter : public rime::Filter {
 
   // Adds every proper prefix of the sentences and the current beam; false when the tree is full.
   bool add_all(Model &m, const vector<u32string> &sentences, size_t step) {
-    for (const auto &s : sentences)
-      for (size_t k = 1; k < s.size(); k++)
+    for (const auto &s : sentences) {
+      if (m.mixed_bpe) {
+        if (node(m, s) < 0) return false;
+      } else for (size_t k = 1; k < s.size(); k++)
         if (node(m, s.substr(0, k)) < 0) return false;
+    }
     for (const auto &b : beams_[step])
       if (node(m, b.text) < 0) return false;
     return true;
@@ -925,6 +987,15 @@ class NovaLmFilter : public rime::Filter {
   // Code-constrained beam from the longest still-valid step to the end. Steps whose code (or
   // chosen character) has not changed since the last key are reused.
   bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed) {
+    // The code beam expands one Han character per syllable. A fixed non-Han
+    // run may re-tokenize previous characters; decoder sentences handle that case.
+    if (m.mixed_bpe && std::any_of(fixed.begin(), fixed.end(), [](const auto &x) {
+          return x.second && !is_han(x.second);
+        })) {
+      beams_.assign(1, {{U"", 0.f}});
+      beam_keys_.clear();
+      return true;
+    }
     size_t step = 0;
     while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
       step++;
@@ -1141,7 +1212,7 @@ class NovaLmFilter : public rime::Filter {
   void resegment(Model &m, vector<Block> &blocks, const u32string &top, const std::function<double(Block &)> &assess) {
     if (blocks.size() < 2) return;
     vector<bool> head_cut;  // per character of top: a block starts here, by the segmentation head; empty = lexicon
-    if (m.lm.has_seg()) {
+    if (m.lm.has_seg() && (!m.mixed_bpe || context_helpers::character_aligned(m.tok, top))) {
       bool any_swapped = false;
       for (const auto &b : blocks) any_swapped = any_swapped || b.swapped;
       if (!any_swapped) return;
@@ -1336,7 +1407,9 @@ class NovaLmFilter : public rime::Filter {
       top += text;
       blocks.push_back(std::move(blk));
     }
-    if (blocks.empty() || top.size() + context_.size() + 2 > (size_t)m.lm.max_pos()) return false;
+    if (blocks.empty()) return false;
+    prepare(m);
+    if (top.size() + context_.size() + 2 > (size_t)m.lm.max_pos()) return false;
     const u32string given = top;  // the tree's text, before anything here changes it
     // Short inputs (1-2 syllables) with no left context are better served by the dictionary + userdb:
     // still score them for orange hints, but do not override the first choice. With context (text committed
@@ -1376,7 +1449,6 @@ class NovaLmFilter : public rime::Filter {
       if (std::find(sentences.begin(), sentences.end(), carry) == sentences.end()) sentences.push_back(carry);
     }
 
-    prepare(m);
     for (int attempt = 0;; attempt++) {
       size_t step = 0;
       while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
@@ -1389,7 +1461,8 @@ class NovaLmFilter : public rime::Filter {
     }
     // The entity head reads the first sentence whole, so its last node goes into this flush too. Without room in the
     // tree the head is skipped on this key (see below); the orange marks and repicks go on.
-    if (entity_ && m.lm.has_ent() && !sentences.empty()) node(m, sentences.front());
+    if (entity_ && m.lm.has_ent() && !sentences.empty() &&
+        (!m.mixed_bpe || context_helpers::character_aligned(m.tok, sentences.front()))) node(m, sentences.front());
     m.lm.flush();
 
     // Sentence scores: decoder sentences and full-length beam sentences, without duplicates.
@@ -1489,7 +1562,8 @@ class NovaLmFilter : public rime::Filter {
     // Person and place names, see the header: the entity head tags the final first sentence, and a name that
     // two or more blocks share is made one block.
     int ent_merged = 0, ent_split = 0;
-    const bool entity_on = entity_ && m.lm.has_ent();
+    const bool entity_on = entity_ && m.lm.has_ent() &&
+                           (!m.mixed_bpe || context_helpers::character_aligned(m.tok, top));
     double ent_flush_ms = 0;
     auto ent_t0 = std::chrono::steady_clock::now();
     if (entity_on && blocks.size() > 1) {
@@ -1670,6 +1744,8 @@ class NovaLmFilter : public rime::Filter {
   vector<int> context_;
   int tail_ = -1, beam_from_ = 0;
   std::unordered_map<u32string, int> prefixes_;
+  context_helpers::TokenPrefixes token_prefixes_;
+  bool history_clipped_word_ = false;
   vector<vector<Beam>> beams_;
   vector<string> beam_keys_;
 };

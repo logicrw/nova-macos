@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=..
 BREW=$(brew --prefix)
-clang++ -O3 -std=c++17 -arch arm64 -dynamiclib -fPIC \
+clang++ -O3 -std=c++17 -DACCELERATE_NEW_LAPACK -arch arm64 -dynamiclib -fPIC \
   -I include -I "$ROOT/librime/src" -I "$ROOT/librime/include" -I "$BREW/include" \
   nova_lm.cc -o "$ROOT/lib/rime-plugins/librime-nova-lm.dylib" \
   -install_name @rpath/librime-nova-lm.dylib \
