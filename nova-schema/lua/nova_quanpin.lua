@@ -1141,6 +1141,82 @@ local function uses_semicolon(ctx)
     return layout ~= nil and layout ~= "quanpin" and T.sp_semicolon[layout] == true
 end
 
+-- 供 nova_hooks（Plugin API v2）查询当前打法与双拼/全拼码表，返回只读副本。
+local function active_layout(ctx)
+    load_table()
+    if not ctx then return "zrm" end
+    if ctx:get_property("nova_layout_type") == "table" then return "table" end
+    if ctx:get_option("quanpin") then return "quanpin" end
+    local gen = ctx:get_property("nova_plugins_gen") or ""
+    if ctx:get_option("zrm") then
+        load_shuangpin("zrm", gen)
+        return "zrm"
+    end
+    local id = ctx:get_property("nova_layout") or ""
+    if id ~= "" and id ~= "zrm" and id ~= "quanpin" then
+        if load_shuangpin(id, gen, ctx:get_property("nova_layout_dir")) then return id end
+    end
+    for _, name in ipairs(LEGACY) do
+        if ctx:get_option(name) and load_shuangpin(name, gen) then return name end
+    end
+    load_shuangpin("zrm", gen)
+    return "zrm"
+end
+
+local function sp_pair_to_zrm(pair, layout)
+    load_table()
+    local sp = T.sp[layout or "zrm"]
+    if type(sp) ~= "table" or type(pair) ~= "string" then return nil end
+    if #pair == 2 then
+        local syl = sp[pair]
+        return syl and T.code[syl] or nil
+    end
+    if #pair == 0 or #pair % 2 ~= 0 then return nil end
+    local parts = {}
+    for i = 1, #pair, 2 do
+        local syl = sp[pair:sub(i, i + 1)]
+        local z = syl and T.code[syl]
+        if not z then return nil end
+        parts[#parts + 1] = z
+    end
+    return table.concat(parts)
+end
+
+local function sp_initial_to_zrm(ch, layout)
+    load_table()
+    local ini = T.sp_initial[layout or "zrm"]
+    if type(ini) ~= "table" or type(ch) ~= "string" or #ch ~= 1 then return nil end
+    local ikey = ini[ch]
+    return ikey and (ikey .. WILDCARD) or nil
+end
+
+local function sp_keys_copy(layout)
+    load_table()
+    local sp = T.sp[layout or "zrm"]
+    if type(sp) ~= "table" then return {} end
+    local out = {}
+    for pair, syl in pairs(sp) do
+        local z = T.code[syl]
+        if z then out[pair] = z end
+    end
+    return out
+end
+
+local function pinyin_to_zrm(py)
+    load_table()
+    if type(py) ~= "string" or py == "" then return nil end
+    local parts = {}
+    for syl in py:gmatch("%S+") do
+        local z = T.code[syl]
+        if not z then return nil end
+        parts[#parts + 1] = z
+    end
+    return #parts > 0 and table.concat(parts) or nil
+end
+
 -- _tokenize / _alternates 只给离线测试用；_load 还给 nova_english 查音节表。
 return { init = init, func = func, fini = fini, _tokenize = tokenize, _load = load_table,
-         _alternates = unit_alternates, _groups = fuzzy_groups, uses_semicolon = uses_semicolon }
+         _alternates = unit_alternates, _groups = fuzzy_groups, uses_semicolon = uses_semicolon,
+         active_layout = active_layout, sp_pair_to_zrm = sp_pair_to_zrm,
+         sp_initial_to_zrm = sp_initial_to_zrm, sp_keys_copy = sp_keys_copy,
+         pinyin_to_zrm = pinyin_to_zrm }

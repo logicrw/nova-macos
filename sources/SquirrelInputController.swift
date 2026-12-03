@@ -29,6 +29,7 @@ final class SquirrelInputController: IMKInputController {
   private var chordKeyCount: Int = 0
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
+  private var idleTimer: Timer?
   private var currentApp: String = ""
   // 全拼时左 Shift 切英文：记录按下时间，判断是短按切换还是配合别的键。
   private var leftShiftTime: Date?
@@ -49,6 +50,7 @@ final class SquirrelInputController: IMKInputController {
     leftShiftUsed = false
     capsShiftTap.reset()
     clearChord()
+    clearIdleTimer()
     if session != 0 && rimeAPI.find_session(session) {
       rimeAPI.clear_composition(session)
     }
@@ -339,6 +341,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
+    clearIdleTimer()
     NSApp.squirrelAppDelegate.panel?.hide()
     super.hidePalettes()
   }
@@ -530,6 +533,30 @@ private extension SquirrelInputController {
     }
   }
 
+  func clearIdleTimer() {
+    if let timer = idleTimer {
+      if timer.isValid {
+        timer.invalidate()
+      }
+      idleTimer = nil
+    }
+  }
+
+  func scheduleIdleTimerIfNeeded(composing: Bool) {
+    clearIdleTimer()
+    guard composing, session != 0,
+          let raw = rimeProperty("nova_idle_ms"),
+          let ms = Int(raw), ms > 0 else { return }
+    let delay = min(max(Double(ms) / 1000.0, 0.05), 10.0)
+    idleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+      guard let self, self.session != 0, self.rimeAPI.find_session(self.session) else { return }
+      self.idleTimer = nil
+      self.rimeAPI.set_property(self.session, "nova_idle_fired", "1")
+      _ = self.rimeAPI.process_key(self.session, 0xffd1, 0)
+      self.rimeUpdate()
+    }
+  }
+
   func createSession() {
     let app = client?.bundleIdentifier() ?? {
       SquirrelInputController.unknownAppCnt &+= 1
@@ -565,6 +592,7 @@ private extension SquirrelInputController {
       session = 0
     }
     clearChord()
+    clearIdleTimer()
   }
 
   func processKey(_ rimeKeycode: UInt32, modifiers rimeModifiers: UInt32) -> Bool {
@@ -732,7 +760,9 @@ private extension SquirrelInputController {
       let selRange = NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end))
       showPanel(preedit: preedit, selRange: selRange, candidates: candidates, comments: comments, labels: labels,
                 pageNo: Int(ctx.menu.page_no), highlighted: Int(ctx.menu.highlighted_candidate_index), numCandidates: numCandidates)
+      let composing = ctx.composition.length > 0
       _ = rimeAPI.free_context(&ctx)
+      scheduleIdleTimerIfNeeded(composing: composing)
     } else {
       hidePalettes()
     }

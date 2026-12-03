@@ -86,6 +86,18 @@ final class NovaPluginStore: ObservableObject {
     return true
   }
 
+  func pluginSettingValues(_ plugin: NovaPlugin) -> [String: String] {
+    NovaPluginSettingsIO.load(userRoot: SquirrelApp.userDir, pluginID: plugin.id)
+  }
+
+  func setPluginSetting(_ plugin: NovaPlugin, key: String, value: String) {
+    var vals = pluginSettingValues(plugin)
+    vals[key] = value
+    NovaPluginSettingsIO.save(userRoot: SquirrelApp.userDir, pluginID: plugin.id, values: vals)
+    UserDefaults.standard.set(Self.generation + 1, forKey: Self.generationKey)
+    NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
+  }
+
   private func changed() {
     UserDefaults.standard.set(Self.generation + 1, forKey: Self.generationKey)
     reload()
@@ -500,6 +512,7 @@ private final class NovaPluginsViewController: NSViewController,
       plugin.homepage, plugin.source, plugin.description, plugin.readme,
       plugin.modelArch, plugin.modelTau, plugin.modelRepickTau, String(plugin.modelSizeBytes), plugin.modelEval,
       String(plugin.overrides), String(plugin.usable && store.inUse(plugin)), String(store.isEnabled(plugin)),
+      plugin.settings.map { "\($0.key):\($0.type):\($0.defaultValue)" }.joined(separator: ","),
       plugin.problems.joined(separator: "\u{1f}")
     ].joined(separator: "\u{1e}")
   }
@@ -1050,6 +1063,110 @@ private final class NovaPluginsViewController: NSViewController,
         inner.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10)
       ])
       detailStack.addFullWidth(box)
+    }
+
+    // Declarative plugin settings block
+    if !plugin.settings.isEmpty && plugin.usable {
+      detailStack.addFullWidth(NovaUI.separator())
+      detailStack.addArrangedSubview(NovaUI.headline("插件设置"))
+      let saved = store.pluginSettingValues(plugin)
+      let settingsCard = NovaRoundedBox()
+      settingsCard.radius = 8
+      settingsCard.fill = { NSColor.secondaryLabelColor.withAlphaComponent(0.06) }
+      let settingsStack = NovaUI.vstack([], spacing: 10)
+      for item in plugin.settings {
+        let cur = saved[item.key] ?? item.defaultValue
+        if item.type == "bool" {
+          let cb = NSButton(checkboxWithTitle: item.label, target: nil, action: nil)
+          cb.font = NovaUI.calloutFont
+          cb.state = (cur == "true" || cur == "1") ? .on : .off
+          cb.onAction { [weak self] ctrl in
+            let on = (ctrl as? NSButton)?.state == .on
+            self?.store.setPluginSetting(plugin, key: item.key, value: on ? "true" : "false")
+          }
+          if !item.hint.isEmpty {
+            let hint = NSTextField(wrappingLabelWithString: item.hint)
+            hint.font = NovaUI.captionFont
+            hint.textColor = .secondaryLabelColor
+            hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            settingsStack.addFullWidth(NovaUI.vstack([cb, hint], spacing: 2))
+          } else {
+            settingsStack.addFullWidth(cb)
+          }
+        } else if item.type == "slider" {
+          let rawVal = Double(cur) ?? Double(item.defaultValue) ?? item.minValue
+          let clamped = min(max(rawVal, item.minValue), item.maxValue)
+          let step = item.step > 0 ? item.step : 0
+          let formatVal: (Double) -> String = { v in
+            let snapped = step > 0 ? ((v - item.minValue) / step).rounded() * step + item.minValue : v
+            let bounded = min(max(snapped, item.minValue), item.maxValue)
+            if step >= 1 && step.truncatingRemainder(dividingBy: 1) == 0 {
+              return String(Int(bounded.rounded()))
+            }
+            return String(format: "%.1f", bounded)
+          }
+          let valLabel = NovaUI.label(formatVal(clamped) + (item.unit.isEmpty ? "" : " \(item.unit)"),
+                                      font: NovaUI.calloutFont, color: .secondaryLabelColor)
+          valLabel.alignment = .right
+          valLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+
+          let slider = NSSlider(value: clamped, minValue: item.minValue, maxValue: item.maxValue, target: nil, action: nil)
+          slider.isContinuous = true
+          slider.onAction { [weak self] ctrl in
+            guard let sl = ctrl as? NSSlider else { return }
+            let formatted = formatVal(sl.doubleValue)
+            if let num = Double(formatted) { sl.doubleValue = num }
+            valLabel.stringValue = formatted + (item.unit.isEmpty ? "" : " \(item.unit)")
+            self?.store.setPluginSetting(plugin, key: item.key, value: formatted)
+          }
+          let titleLbl = NovaUI.label(item.label, font: NovaUI.calloutFont)
+          let row = NovaUI.hstack([titleLbl, slider, valLabel], spacing: 10, alignment: .centerY)
+          if !item.hint.isEmpty {
+            let hint = NSTextField(wrappingLabelWithString: item.hint)
+            hint.font = NovaUI.captionFont
+            hint.textColor = .secondaryLabelColor
+            hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            settingsStack.addFullWidth(NovaUI.vstack([row, hint], spacing: 3))
+          } else {
+            settingsStack.addFullWidth(row)
+          }
+        } else if item.type == "select" {
+          let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+          popup.controlSize = .regular
+          var selectedIdx = 0
+          for (idx, opt) in item.options.enumerated() {
+            popup.addItem(withTitle: opt.title)
+            if opt.value == cur { selectedIdx = idx }
+          }
+          if !item.options.isEmpty { popup.selectItem(at: selectedIdx) }
+          popup.onAction { [weak self] ctrl in
+            guard let pb = ctrl as? NSPopUpButton else { return }
+            let idx = pb.indexOfSelectedItem
+            guard idx >= 0 && idx < item.options.count else { return }
+            self?.store.setPluginSetting(plugin, key: item.key, value: item.options[idx].value)
+          }
+          let titleLbl = NovaUI.label(item.label, font: NovaUI.calloutFont)
+          let row = NovaUI.hstack([titleLbl, NovaUI.spacer(), popup], spacing: 10, alignment: .centerY)
+          if !item.hint.isEmpty {
+            let hint = NSTextField(wrappingLabelWithString: item.hint)
+            hint.font = NovaUI.captionFont
+            hint.textColor = .secondaryLabelColor
+            hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            settingsStack.addFullWidth(NovaUI.vstack([row, hint], spacing: 3))
+          } else {
+            settingsStack.addFullWidth(row)
+          }
+        }
+      }
+      settingsStack.translatesAutoresizingMaskIntoConstraints = false
+      settingsCard.addSubview(settingsStack)
+      NSLayoutConstraint.activate([
+        settingsStack.topAnchor.constraint(equalTo: settingsCard.topAnchor, constant: 10),
+        settingsStack.leadingAnchor.constraint(equalTo: settingsCard.leadingAnchor, constant: 12),
+        settingsStack.trailingAnchor.constraint(equalTo: settingsCard.trailingAnchor, constant: -12),
+        settingsStack.bottomAnchor.constraint(equalTo: settingsCard.bottomAnchor, constant: -10)
+      ])
+      detailStack.addFullWidth(settingsCard)
     }
 
     // README.md section

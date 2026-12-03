@@ -79,15 +79,34 @@ def scalar(s):
     return s
 
 
+def split_flow_items(s):
+    items, buf, quote = [], [], None
+    for c in s:
+        if quote:
+            if c == quote:
+                quote = None
+            buf.append(c)
+        elif c in "\"'":
+            quote = c
+            buf.append(c)
+        elif c == ",":
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(c)
+    items.append("".join(buf))
+    return items
+
+
 def flow(s):
     s = s.strip()
     if s.startswith("[") and s.endswith("]"):
         inner = s[1:-1].strip()
-        return [scalar(x) for x in inner.split(",")] if inner else []
+        return [scalar(x) for x in split_flow_items(inner)] if inner else []
     if s.startswith("{") and s.endswith("}"):
         inner = s[1:-1].strip()
         out = {}
-        for part in inner.split(",") if inner else []:
+        for part in split_flow_items(inner) if inner else []:
             k, sep, v = part.partition(":")
             if not sep:
                 raise ValueError(f"看不懂：{s}")
@@ -549,6 +568,71 @@ def check_hook(data, errors):
             errors.append(f"hook.lua 禁止使用沙盒外全局符号：{label}")
 
 
+SETTING_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+FINITE_NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def parse_finite_num(s):
+    if not isinstance(s, str) or not FINITE_NUM_RE.fullmatch(s):
+        return None
+    return float(s)
+
+
+def check_settings(m, errors):
+    if "settings" not in m:
+        return
+    raw = m.get("settings")
+    if not isinstance(raw, dict) or not raw:
+        errors.append("settings 应为非空映射")
+        return
+    for key, spec in raw.items():
+        if not SETTING_KEY_RE.fullmatch(key):
+            errors.append(f"settings 的键只能用字母、数字和 _：{key}")
+            continue
+        if not isinstance(spec, dict):
+            errors.append(f"settings.{key} 应为 {{...}} 映射")
+            continue
+        stype = spec.get("type", "")
+        if stype not in ("bool", "slider", "select"):
+            errors.append(f"settings.{key} 的 type 只能是 bool、slider 或 select，现在是 {stype}")
+            continue
+        label = spec.get("label", "")
+        if not label:
+            errors.append(f"settings.{key} 缺少 label")
+        if stype == "bool":
+            dval = spec.get("default", "")
+            if dval not in ("true", "false"):
+                errors.append(f"settings.{key} 的 default 只能是 true 或 false，现在是 {dval}")
+        elif stype == "slider":
+            vmin = parse_finite_num(spec.get("min"))
+            vmax = parse_finite_num(spec.get("max"))
+            vdef = parse_finite_num(spec.get("default"))
+            if vmin is None or vmax is None or vdef is None or not (vmin < vmax) or vdef < vmin or vdef > vmax:
+                errors.append(f"settings.{key} 的 min、max、default 应为有效数字且满足 min <= default <= max")
+            step_raw = spec.get("step", "")
+            if step_raw != "":
+                vstep = parse_finite_num(step_raw)
+                if vstep is None or vstep <= 0:
+                    errors.append(f"settings.{key} 的 step 应为正数，现在是 {step_raw}")
+        elif stype == "select":
+            opts_raw = spec.get("options", "")
+            seen_vals = set()
+            ok = bool(opts_raw)
+            for item in opts_raw.split("|") if opts_raw else []:
+                ov, sep, ot = item.partition(":")
+                ov, ot = ov.strip(), ot.strip()
+                if not sep or not ov or not ot or ov in seen_vals:
+                    ok = False
+                    break
+                seen_vals.add(ov)
+            if not ok:
+                errors.append(f"settings.{key} 的 options 应为「值:名称|值:名称」")
+            else:
+                dval = spec.get("default", "")
+                if dval not in seen_vals:
+                    errors.append(f"settings.{key} 的 default 不在 options 里：{dval}")
+
+
 def is_unit_open_float(s):
     if not isinstance(s, str) or not re.fullmatch(r"\d+\.\d+", s):
         return False
@@ -637,6 +721,7 @@ def check(files, manifest_text, syllables=None, base=None, folder_name=None):
         if not FILE_RE.match(name):
             errors.append(f"文件名 {name} 不合规（不能有子文件夹）")
     check_files(files, m, errors)
+    check_settings(m, errors)
     need = NEEDS.get(ptype)
     if need and need not in files:
         errors.append(f"{ptype} 插件要有 {need}")

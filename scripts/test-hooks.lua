@@ -257,6 +257,134 @@ do
     check(#errors == 1 and errors[1]:find("instruction limit exceeded", 1, true) ~= nil, "pcall cannot bypass instruction limit")
 end
 
+-- 6. Plugin API v2: settings, storage, commit_text, request_idle / on_idle, tree.add_alts
+do
+    local p5_dir = tmp_root .. "/plugin_v2/"
+    mkdir(p5_dir)
+    mkdir(tmp_root .. "/user_data/plugin_settings")
+    mkdir(tmp_root .. "/user_data/plugin_data")
+    write_file(p5_dir .. "manifest.yaml", [[
+id: plugin_v2
+type: hook
+name: V2 Test
+version: 1.0.0
+author: Test
+license: MIT
+settings:
+  enabled_flag: {type: bool, label: "开关", default: true}
+  wait_sec: {type: slider, label: "等待", min: 0, max: 5, step: 0.5, default: 1.5}
+  style: {type: select, label: "风格", options: "a:甲|b:乙", default: "a"}
+files:
+  hook.lua: 00
+]])
+    write_file(p5_dir .. "hook.lua", [[
+        return {
+            on_key = function(key, c)
+                if key.keycode == 0xffc5 then
+                    nova.storage.set("k1", "line1\nline2\tval")
+                    nova.commit_text("DIRECT:" .. nova.settings.style .. ":" .. tostring(nova.settings.wait_sec))
+                    return true
+                end
+            end,
+            on_idle = function(c)
+                c:set_property("idle_callback_ran", "yes")
+            end,
+            on_filter = function(cands, c)
+                if not nova.is_idle(c) then
+                    nova.request_idle(c, nova.settings.wait_sec * 1000)
+                    return nil
+                end
+                local saved = nova.storage.get("k1") or ""
+                nova.tree.add_alts(c, 1, {
+                    { text = "补备选", from = 0, to = 4, code = "nihk" },
+                    { text = saved:find("\n", 1, true) and "转义正常" or "转义坏了" },
+                })
+                return nil
+            end,
+        }
+    ]])
+
+    local committed_texts = {}
+    env.engine.commit_text = function(_, t) committed_texts[#committed_texts + 1] = t end
+    ctx.input = "nihz"
+    ctx.refresh_non_confirmed_composition = function() end
+    ctx:set_property("nova_user_lua_dir", tmp_root .. "/user_data/")
+    ctx:set_property("nova_hooks", p5_dir)
+    ctx:set_property("nova_plugins_gen", "7")
+
+    -- Default settings + commit_text + storage write
+    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1, "v2 F8 key accepted")
+    check(committed_texts[#committed_texts] == "DIRECT:a:1.5", "v2 default settings & commit_text work")
+
+    -- Override settings via plugin_settings/<id>.tsv and hot-reload
+    write_file(tmp_root .. "/user_data/plugin_settings/plugin_v2.tsv", "style\tb\nwait_sec\t2.5\n")
+    ctx:set_property("nova_plugins_gen", "8")
+    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1, "v2 F8 after reload accepted")
+    check(committed_texts[#committed_texts] == "DIRECT:b:2.5", "v2 overridden settings loaded")
+
+    -- First filter pass requests idle (2500ms) without modifying nova_tree
+    ctx:set_property("nova_tree", "0a0\t0\t4\tnihz\t你号\31")
+    ctx:set_property("nova_idle_state", "")
+    yield = function() end
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你号") }), env)
+    check(ctx:get_property("nova_idle_ms") == "2500", "v2 request_idle wrote 2500ms")
+
+    -- Simulate frontend firing idle F20
+    ctx:set_property("nova_idle_fired", "1")
+    check(hooks.processor.func({ keycode = 0xffd1 }, env) == 1, "v2 idle F20 handled")
+    check(ctx:get_property("idle_callback_ran") == "yes", "v2 on_idle invoked")
+    check(ctx:get_property("nova_idle_state") == "nihz", "v2 idle state latched to current input")
+
+    -- Re-run filter in idle state: storage round-tripped from disk & tree.add_alts appended alts
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你号") }), env)
+    local tree_after = ctx:get_property("nova_tree") or ""
+    check(tree_after:find("0oa0\t", 1, true) ~= nil, "v2 tree.add_alts added overview flag o")
+    check(tree_after:find("补备选\031\0314\0310\031nihk", 1, true) ~= nil, "v2 tree.add_alts encoded replacement code")
+    check(tree_after:find("转义正常", 1, true) ~= nil, "v2 storage persisted multiline/tab value")
+end
+
+-- 7. Official built-in plugins smoke test: game-banter & shuangpin-pro
+do
+    rime_api = {
+        get_user_data_dir = function() return tmp_root .. "/user_data" end,
+        get_shared_data_dir = function() return "nova-schema" end,
+    }
+    ctx.get_option = function(_, opt) return opt == "zrm" end
+    local committed = {}
+    env.engine.commit_text = function(_, t) committed[#committed + 1] = t end
+
+    -- game-banter: F8 direct commit + odx candidate list
+    ctx.input = ""
+    ctx:set_property("nova_hooks", "plugins/game-banter/")
+    ctx:set_property("nova_plugins_gen", "9")
+    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1, "game-banter F8 accepted")
+    check(#committed == 1 and #committed[1] > 6, "game-banter F8 committed witty banter")
+
+    local gb_out = {}
+    yield = function(c) gb_out[#gb_out + 1] = c end
+    hooks.translator.func("odx", { _start = 0, _end = 3 }, env)
+    check(#gb_out == 6, "game-banter odx yields 6 candidates")
+
+    -- shuangpin-pro: abbreviation + pause gating + 0s immediate mode
+    write_file(tmp_root .. "/user_data/plugin_settings/shuangpin-pro.tsv", "idle_delay\t0.0\n")
+    ctx.input = "llm"
+    ctx:set_property("nova_qp_raw", "llm")
+    ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
+    ctx:set_property("nova_hooks", "plugins/shuangpin-pro/")
+    ctx:set_property("nova_plugins_gen", "10")
+    yield = function() end
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    local sp_tree = ctx:get_property("nova_tree") or ""
+    check(sp_tree:find("LLM", 1, true) ~= nil, "shuangpin-pro injected LLM abbreviation into tree")
+
+    -- Remember custom casing on commit ("LlmCustom")
+    ctx:fire_commit("LlmCustom")
+    ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    local sp_tree2 = ctx:get_property("nova_tree") or ""
+    check(sp_tree2:find("LlmCustom", 1, true) ~= nil, "shuangpin-pro remembered custom abbreviation from commit")
+end
+
 hooks.processor.fini(env)
 os.execute('rm -rf "' .. tmp_root .. '"')
 

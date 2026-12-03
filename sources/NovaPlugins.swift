@@ -22,6 +22,7 @@ struct NovaManifest {
   var scalars = [String: String]()
   var lists = [String: [String]]()
   var maps = [String: [String: String]]()
+  var mapKeys = [String: [String]]()
   var keys = [String]()
 
   subscript(_ key: String) -> String? { scalars[key] }
@@ -55,17 +56,38 @@ struct NovaManifest {
 
   private enum Flow { case scalar(String), list([String]), map([String: String]) }
 
+  private static func splitFlowItems(_ s: Substring) -> [Substring] {
+    var items = [Substring]()
+    var quote: Character?
+    var start = s.startIndex
+    var idx = s.startIndex
+    while idx < s.endIndex {
+      let c = s[idx]
+      if let q = quote {
+        if c == q { quote = nil }
+      } else if c == "\"" || c == "'" {
+        quote = c
+      } else if c == "," {
+        items.append(s[start..<idx])
+        start = s.index(after: idx)
+      }
+      idx = s.index(after: idx)
+    }
+    items.append(s[start..<s.endIndex])
+    return items
+  }
+
   private static func flow(_ s: Substring) -> Flow? {
     let t = s.trimmingCharacters(in: .whitespaces)
     if t.hasPrefix("[") && t.hasSuffix("]") {
       let inner = t.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
-      return .list(inner.isEmpty ? [] : inner.split(separator: ",", omittingEmptySubsequences: false).map { scalar($0) })
+      return .list(inner.isEmpty ? [] : splitFlowItems(inner[...]).map { scalar($0) })
     }
     if t.hasPrefix("{") && t.hasSuffix("}") {
       let inner = t.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
       var map = [String: String]()
       if !inner.isEmpty {
-        for part in inner.split(separator: ",", omittingEmptySubsequences: false) {
+        for part in splitFlowItems(inner[...]) {
           guard let colon = part.firstIndex(of: ":") else { return nil }
           map[scalar(part[..<colon])] = scalar(part[part.index(after: colon)...])
         }
@@ -139,13 +161,20 @@ struct NovaManifest {
         errors.append("manifest.yaml 第 \(n) 行：应为「键: 值」")
         continue
       }
-      if pending.remove(p) != nil { m.maps[p] = [:] }
+      if pending.remove(p) != nil {
+        m.maps[p] = [:]
+        m.mapKeys[p] = []
+      }
       guard m.maps[p] != nil else {
         errors.append("manifest.yaml 第 \(n) 行：\(p) 下混了列表和映射")
         continue
       }
       // 映射的值原样记成字符串（keymap 里的 {zh: v} 只给键位图用，这里不展开）。
-      m.maps[p]![scalar(body[..<colon])] = scalar(body[body.index(after: colon)...])
+      let subKey = scalar(body[..<colon])
+      if m.maps[p]![subKey] == nil {
+        m.mapKeys[p, default: []].append(subKey)
+      }
+      m.maps[p]![subKey] = scalar(body[body.index(after: colon)...])
     }
     for key in pending { m.scalars[key] = "" }
     return (m, errors)
@@ -270,6 +299,7 @@ struct NovaPluginCheck {
       errors.append("文件名 \(name) 不合规（不能有子文件夹）")
     }
     checkFiles(files)
+    checkSettings()
     if let need = Self.needs[type] {
       if let data = files[need] {
         if type == "shuangpin" { checkShuangpin(data, syllables) }
@@ -701,6 +731,84 @@ struct NovaPluginCheck {
     }
   }
 
+  private static let settingKeyPattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9_]{1,64}$")
+  private static let finiteNumPattern = try! NSRegularExpression(pattern: "^-?\\d+(\\.\\d+)?$")
+
+  fileprivate static func parseFiniteNumber(_ s: String?) -> Double? {
+    guard let s, !s.isEmpty, matches(finiteNumPattern, s) else { return nil }
+    return Double(s)
+  }
+
+  private mutating func checkSettings() {
+    guard manifest.keys.contains("settings") else { return }
+    guard let raw = manifest.maps["settings"], !raw.isEmpty else {
+      errors.append("settings 应为非空映射")
+      return
+    }
+    let orderedKeys = manifest.mapKeys["settings"] ?? raw.keys.sorted()
+    for key in orderedKeys {
+      guard let rawSpec = raw[key] else { continue }
+      guard Self.matches(Self.settingKeyPattern, key) else {
+        errors.append("settings 的键只能用字母、数字和 _：\(key)")
+        continue
+      }
+      guard let spec = NovaManifest.inlineMap(rawSpec) else {
+        errors.append("settings.\(key) 应为 {...} 映射")
+        continue
+      }
+      let stype = spec["type"] ?? ""
+      guard stype == "bool" || stype == "slider" || stype == "select" else {
+        errors.append("settings.\(key) 的 type 只能是 bool、slider 或 select，现在是 \(stype)")
+        continue
+      }
+      let label = spec["label"] ?? ""
+      if label.isEmpty {
+        errors.append("settings.\(key) 缺少 label")
+      }
+      if stype == "bool" {
+        let dval = spec["default"] ?? ""
+        if dval != "true" && dval != "false" {
+          errors.append("settings.\(key) 的 default 只能是 true 或 false，现在是 \(dval)")
+        }
+      } else if stype == "slider" {
+        let vmin = Self.parseFiniteNumber(spec["min"])
+        let vmax = Self.parseFiniteNumber(spec["max"])
+        let vdef = Self.parseFiniteNumber(spec["default"])
+        if vmin == nil || vmax == nil || vdef == nil || !(vmin! < vmax!) || vdef! < vmin! || vdef! > vmax! {
+          errors.append("settings.\(key) 的 min、max、default 应为有效数字且满足 min <= default <= max")
+        }
+        let stepRaw = spec["step"] ?? ""
+        if !stepRaw.isEmpty {
+          if let vstep = Self.parseFiniteNumber(stepRaw), vstep > 0 {
+          } else {
+            errors.append("settings.\(key) 的 step 应为正数，现在是 \(stepRaw)")
+          }
+        }
+      } else if stype == "select" {
+        let optsRaw = spec["options"] ?? ""
+        var seenVals = Set<String>()
+        var ok = !optsRaw.isEmpty
+        if ok {
+          for item in optsRaw.split(separator: "|", omittingEmptySubsequences: false) {
+            guard let colon = item.firstIndex(of: ":") else { ok = false; break }
+            let ov = item[..<colon].trimmingCharacters(in: .whitespaces)
+            let ot = item[item.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if ov.isEmpty || ot.isEmpty || seenVals.contains(ov) { ok = false; break }
+            seenVals.insert(ov)
+          }
+        }
+        if !ok {
+          errors.append("settings.\(key) 的 options 应为「值:名称|值:名称」")
+        } else {
+          let dval = spec["default"] ?? ""
+          if !seenVals.contains(dval) {
+            errors.append("settings.\(key) 的 default 不在 options 里：\(dval)")
+          }
+        }
+      }
+    }
+  }
+
   private static func isUnitOpenFloat(_ s: String) -> Bool {
     let parts = s.split(separator: ".", omittingEmptySubsequences: false)
     guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
@@ -762,6 +870,59 @@ enum NovaSHA256 {
 
 // MARK: - 插件
 
+struct NovaPluginSettingOption: Hashable {
+  let value: String
+  let title: String
+}
+
+struct NovaPluginSetting: Hashable {
+  let key: String
+  let type: String  // "bool" | "slider" | "select"
+  let label: String
+  let defaultValue: String
+  let minValue: Double
+  let maxValue: Double
+  let step: Double
+  let unit: String
+  let hint: String
+  let options: [NovaPluginSettingOption]
+
+  static func parseAll(from m: NovaManifest) -> [NovaPluginSetting] {
+    guard let raw = m.maps["settings"], !raw.isEmpty else { return [] }
+    let orderedKeys = m.mapKeys["settings"] ?? raw.keys.sorted()
+    var out = [NovaPluginSetting]()
+    for key in orderedKeys {
+      guard let rawSpec = raw[key], let spec = NovaManifest.inlineMap(rawSpec) else { continue }
+      let stype = spec["type"] ?? ""
+      let label = spec["label"] ?? ""
+      guard !label.isEmpty, stype == "bool" || stype == "slider" || stype == "select" else { continue }
+      var options = [NovaPluginSettingOption]()
+      if stype == "select", let optsRaw = spec["options"] {
+        for item in optsRaw.split(separator: "|", omittingEmptySubsequences: false) {
+          guard let colon = item.firstIndex(of: ":") else { continue }
+          let ov = item[..<colon].trimmingCharacters(in: .whitespaces)
+          let ot = item[item.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+          if !ov.isEmpty && !ot.isEmpty {
+            options.append(NovaPluginSettingOption(value: ov, title: ot))
+          }
+        }
+      }
+      out.append(NovaPluginSetting(
+        key: key,
+        type: stype,
+        label: label,
+        defaultValue: spec["default"] ?? "",
+        minValue: NovaPluginCheck.parseFiniteNumber(spec["min"]) ?? 0,
+        maxValue: NovaPluginCheck.parseFiniteNumber(spec["max"]) ?? 1,
+        step: NovaPluginCheck.parseFiniteNumber(spec["step"]) ?? 0,
+        unit: spec["unit"] ?? "",
+        hint: spec["hint"] ?? "",
+        options: options))
+    }
+    return out
+  }
+}
+
 struct NovaPlugin: Identifiable, Hashable {
   let id: String
   let type: String
@@ -779,6 +940,8 @@ struct NovaPlugin: Identifiable, Hashable {
   let builtin: Bool
   /// 可选的插件说明文档（README.md）。
   var readme = ""
+  /// 声明式插件设置项（manifest 的 settings:）。
+  var settings = [NovaPluginSetting]()
   /// 模型插件元数据（type == "model" 时有效）。
   var modelArch = ""
   var modelTau = ""
@@ -863,6 +1026,7 @@ enum NovaPlugins {
           if readmeText.hasPrefix("\u{FEFF}") { readmeText.removeFirst() }
           plugin.readme = readmeText
         }
+        plugin.settings = NovaPluginSetting.parseAll(from: m)
         if plugin.type == "model" {
           plugin.modelArch = m["arch"] ?? "gpt2"
           plugin.modelTau = m["tau"] ?? ""
@@ -1215,5 +1379,45 @@ struct NovaKeymap {
       map.apply(manifest: keymap)
     }
     return map
+  }
+}
+
+/// 读写 `<用户目录>/plugin_settings/<plugin_id>.tsv`（每行 `key\tvalue`）。
+enum NovaPluginSettingsIO {
+  static func load(userRoot: URL, pluginID: String) -> [String: String] {
+    guard NovaPluginCheck.matches(NovaPluginCheck.idPattern, pluginID) else { return [:] }
+    let file = userRoot.appendingPathComponent("plugin_settings", isDirectory: true)
+      .appendingPathComponent("\(pluginID).tsv")
+    guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [:] }
+    var out = [String: String]()
+    for raw in text.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n") {
+      if raw.isEmpty || raw.hasPrefix("#") { continue }
+      guard let tab = raw.firstIndex(of: "\t") else { continue }
+      let key = String(raw[..<tab])
+      let val = String(raw[raw.index(after: tab)...])
+      if !key.isEmpty { out[key] = val }
+    }
+    return out
+  }
+
+  @discardableResult
+  static func save(userRoot: URL, pluginID: String, values: [String: String]) -> Bool {
+    guard NovaPluginCheck.matches(NovaPluginCheck.idPattern, pluginID) else { return false }
+    let dir = userRoot.appendingPathComponent("plugin_settings", isDirectory: true)
+    do {
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      let file = dir.appendingPathComponent("\(pluginID).tsv")
+      let lines = values.keys.sorted().compactMap { key -> String? in
+        guard let val = values[key] else { return nil }
+        let clean = val.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+          .replacingOccurrences(of: "\t", with: " ")
+        return "\(key)\t\(clean)"
+      }
+      let content = lines.isEmpty ? "" : (lines.joined(separator: "\n") + "\n")
+      try content.write(to: file, atomically: true, encoding: .utf8)
+      return true
+    } catch {
+      return false
+    }
   }
 }

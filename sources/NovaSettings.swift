@@ -192,8 +192,16 @@ enum NovaOptions {
     let lmModel = activeModel.map { $0.url.appendingPathComponent("model.gguf").path } ?? ""
     let lmTau = activeModel?.modelTau ?? ""
     let lmRepickTau = activeModel?.modelRepickTau ?? ""
+    let userRoot = SquirrelApp.userDir
+    if !hookDirs.isEmpty {
+      try? FileManager.default.createDirectory(at: userRoot.appendingPathComponent("plugin_data", isDirectory: true),
+                                               withIntermediateDirectories: true)
+      try? FileManager.default.createDirectory(at: userRoot.appendingPathComponent("plugin_settings", isDirectory: true),
+                                               withIntermediateDirectories: true)
+    }
     return [("nova_layout", current), ("nova_layout_type", layoutType),
             ("nova_layout_dir", current == "zrm" || current == quanpin.id ? "" : dir),
+            ("nova_user_lua_dir", userRoot.path + "/"),
             ("nova_dicts", dictDirs),
             ("nova_hooks", hookDirs),
             ("nova_phrases_dirs", phraseDirs),

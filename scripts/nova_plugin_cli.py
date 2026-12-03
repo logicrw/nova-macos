@@ -79,9 +79,9 @@ PLUGIN_TYPES = {
         "optional_manifest_fields": [],
     },
     "hook": {
-        "description": "Sandboxed Lua hook script (hook.lua) without OS/IO/debug APIs.",
+        "description": "Sandboxed Lua hook script (hook.lua) with Plugin API v2 (nova.settings, nova.storage, nova.lookup, nova.tree, nova.commit_text, nova.request_idle).",
         "required_files": ["hook.lua"],
-        "optional_manifest_fields": ["hook_point", "priority"],
+        "optional_manifest_fields": ["hook_point", "priority", "settings"],
     },
     "algebra": {
         "description": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin.",
@@ -117,15 +117,34 @@ def scalar(s: str) -> str:
     return s
 
 
+def split_flow_items(s: str):
+    items, buf, quote = [], [], None
+    for c in s:
+        if quote:
+            if c == quote:
+                quote = None
+            buf.append(c)
+        elif c in "\"'":
+            quote = c
+            buf.append(c)
+        elif c == ",":
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(c)
+    items.append("".join(buf))
+    return items
+
+
 def flow(s: str):
     s = s.strip()
     if s.startswith("[") and s.endswith("]"):
         inner = s[1:-1].strip()
-        return [scalar(x) for x in inner.split(",")] if inner else []
+        return [scalar(x) for x in split_flow_items(inner)] if inner else []
     if s.startswith("{") and s.endswith("}"):
         inner = s[1:-1].strip()
         out = {}
-        for part in inner.split(",") if inner else []:
+        for part in split_flow_items(inner) if inner else []:
             k, sep, v = part.partition(":")
             if not sep:
                 raise ValueError(f"Invalid flow mapping: {s}")
@@ -397,6 +416,58 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
                 except UnicodeDecodeError:
                     errors.append("README.md: must be valid UTF-8")
 
+    if "settings" in m:
+        raw_settings = m.get("settings")
+        if not isinstance(raw_settings, dict) or not raw_settings:
+            errors.append("settings 应为非空映射")
+        else:
+            key_re = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+            num_re = re.compile(r"^-?\d+(\.\d+)?$")
+            for skey, spec in raw_settings.items():
+                if not key_re.fullmatch(skey):
+                    errors.append(f"settings 的键只能用字母、数字和 _：{skey}")
+                    continue
+                if not isinstance(spec, dict):
+                    errors.append(f"settings.{skey} 应为 {{...}} 映射")
+                    continue
+                stype = spec.get("type", "")
+                if stype not in ("bool", "slider", "select"):
+                    errors.append(f"settings.{skey} 的 type 只能是 bool、slider 或 select，现在是 {stype}")
+                    continue
+                if not spec.get("label", ""):
+                    errors.append(f"settings.{skey} 缺少 label")
+                if stype == "bool":
+                    dval = spec.get("default", "")
+                    if dval not in ("true", "false"):
+                        errors.append(f"settings.{skey} 的 default 只能是 true 或 false，现在是 {dval}")
+                elif stype == "slider":
+                    smin, smax, sdef = spec.get("min"), spec.get("max"), spec.get("default")
+                    vmin = float(smin) if isinstance(smin, str) and num_re.fullmatch(smin) else None
+                    vmax = float(smax) if isinstance(smax, str) and num_re.fullmatch(smax) else None
+                    vdef = float(sdef) if isinstance(sdef, str) and num_re.fullmatch(sdef) else None
+                    if vmin is None or vmax is None or vdef is None or not (vmin < vmax) or vdef < vmin or vdef > vmax:
+                        errors.append(f"settings.{skey} 的 min、max、default 应为有效数字且满足 min <= default <= max")
+                    step_raw = spec.get("step", "")
+                    if step_raw != "":
+                        vstep = float(step_raw) if isinstance(step_raw, str) and num_re.fullmatch(step_raw) else None
+                        if vstep is None or vstep <= 0:
+                            errors.append(f"settings.{skey} 的 step 应为正数，现在是 {step_raw}")
+                elif stype == "select":
+                    opts_raw = spec.get("options", "")
+                    seen_vals = set()
+                    ok = bool(opts_raw)
+                    for item in opts_raw.split("|") if opts_raw else []:
+                        ov, sep, ot = item.partition(":")
+                        ov, ot = ov.strip(), ot.strip()
+                        if not sep or not ov or not ot or ov in seen_vals:
+                            ok = False
+                            break
+                        seen_vals.add(ov)
+                    if not ok:
+                        errors.append(f"settings.{skey} 的 options 应为「值:名称|值:名称」")
+                    elif spec.get("default", "") not in seen_vals:
+                        errors.append(f"settings.{skey} 的 default 不在 options 里：{spec.get('default', '')}")
+
     if "hook.lua" in files:
         errors.extend(check_hook_lua(files["hook.lua"]))
 
@@ -430,11 +501,27 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
 
 def cmd_schema(_args) -> int:
     spec = {
-        "schema_version": 1,
+        "schema_version": 2,
         "nova_version": NOVA_VERSION,
         "manifest_format": "YAML subset (top-level scalars, flow lists/maps, 2-space indented maps/lists)",
         "required_fields": list(REQUIRED_MANIFEST_KEYS),
-        "optional_fields": ["description", "homepage", "source", "min_nova"],
+        "optional_fields": ["description", "homepage", "source", "min_nova", "settings"],
+        "settings_types": {
+            "bool": "{type: bool, label: \"...\", default: true|false, hint: \"...\"}",
+            "slider": "{type: slider, label: \"...\", min: 0, max: 5, step: 0.5, default: 2.0, unit: \"秒\", hint: \"...\"}",
+            "select": "{type: select, label: \"...\", options: \"val1:标题1|val2:标题2\", default: \"val1\", hint: \"...\"}",
+        },
+        "hook_sandbox_v2": [
+            "nova.id", "nova.dir", "nova.read_file(rel)",
+            "nova.settings", "nova.get_setting(key, fallback)",
+            "nova.storage.{get,set,all}",
+            "nova.lookup(zrm_code, limit)", "nova.lookup_pinyin(py, limit)",
+            "nova.layout(ctx)", "nova.sp_to_zrm(str, lid)", "nova.sp_initial(ch, lid)", "nova.sp_keys(lid)",
+            "nova.commit_text(text)",
+            "nova.request_idle(ctx, delay_ms)", "nova.is_idle(ctx)", "on_idle(ctx)",
+            "nova.tree.{blocks,add_alts}",
+            "nova.now_ms()", "nova.random(m, n)",
+        ],
         "optional_files": ["README.md"],
         "readme_max_bytes": README_MAX_BYTES,
         "id_pattern": ID_RE.pattern,
