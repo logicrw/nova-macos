@@ -813,22 +813,33 @@ end
 -- 备选带上起点，和块的起点不同，nova_tree_keys 据此只固定这个字。
 local MAX_CHAR_ALTS = 4
 
-local function char_alternatives(env, tokens, offsets, block, k, result)
+local function char_alternatives(env, tokens, offsets, block, k, result, seen)
     local current = char_sub(block.text, k - block.first + 1, k - block.first + 1)
+    -- 光标停在多字词非末字（如「先进」里的「先」）时，允许选这个单字本身来把词拆开、让后面重新解码。
+    local allow_current = k < block.last
     local weights = span_weights(env, tokens[k], 1)
+    local has_current = false
     for _, word in ipairs(words_from(env, tokens, k)[1] or {}) do
         if #result >= MAX_CHAR_ALTS then break end
-        if word[1] ~= current and utf8.len(word[1]) == 1 then
+        if (allow_current or word[1] ~= current) and utf8.len(word[1]) == 1 then
             result[#result + 1] = { text = word[1], from = offsets[k], to = offsets[k] + #tokens[k],
                                     share = share_of(weights, word[1]) }
+            if k == block.first and seen then seen[word[1]] = true end
+            if word[1] == current then has_current = true end
         end
+    end
+    if allow_current and not has_current and current ~= "" then
+        local item = { text = current, from = offsets[k], to = offsets[k] + #tokens[k],
+                       share = share_of(weights, current) }
+        if #result >= MAX_CHAR_ALTS then result[MAX_CHAR_ALTS] = item else result[#result + 1] = item end
+        if k == block.first and seen then seen[current] = true end
     end
 end
 
 local function alternatives(env, tokens, offsets, block, cursor_syllable)
     local result, seen = {}, { [block.text] = true }
     if cursor_syllable and block.last > block.first then
-        char_alternatives(env, tokens, offsets, block, cursor_syllable, result)
+        char_alternatives(env, tokens, offsets, block, cursor_syllable, result, seen)
     end
     local by_length = words_from(env, tokens, block.first)
     local function add(length, limit)
@@ -898,9 +909,10 @@ local function all_alternatives(env, tokens, offsets, block, cursor_syllable)
     local length = block.last - block.first + 1
     if cursor_syllable and length > 1 then
         local current = char_sub(block.text, cursor_syllable - block.first + 1, cursor_syllable - block.first + 1)
+        local allow_current = cursor_syllable < block.last
         local chars = {}
         for _, text in ipairs(span_words(env, tokens[cursor_syllable], 1, PAGE_LIMIT)) do
-            if text ~= current then chars[#chars + 1] = text end
+            if allow_current or text ~= current then chars[#chars + 1] = text end
         end
         more(cursor_syllable, offsets[cursor_syllable], chars)
     end
