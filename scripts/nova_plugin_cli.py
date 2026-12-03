@@ -322,8 +322,8 @@ def check_model_plugin(m: dict, data: bytes) -> list:
         errors.append("model.gguf: invalid GGUF magic header (must start with ASCII 'GGUF')")
     if "arch" in m:
         arch = m["arch"] if isinstance(m["arch"], str) else ""
-        if arch not in ("gpt2", "llama"):
-            errors.append(f"arch: must be 'gpt2' or 'llama', got '{arch}'")
+        if arch not in ("gpt2", "llama", "qwen2", "qwen3", "qwen35"):
+            errors.append(f"arch: must be one of 'gpt2', 'llama', 'qwen2', 'qwen3', 'qwen35', got '{arch}'")
     if "tokenizer" in m:
         tok = m["tokenizer"] if isinstance(m["tokenizer"], str) else ""
         listed = m.get("files")

@@ -163,7 +163,7 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
 **manifest 里另加的可选字段：**
 
 ```yaml
-arch: llama              # 可选：gpt2 | llama，默认 gpt2
+arch: llama              # 可选：gpt2 | llama | qwen2 | qwen3 | qwen35，默认 gpt2
 tokenizer: tokenizer.json   # 可选：插件内的相对文件名，且必须在 files: 中列出
 context: 512             # 可选：正整数，模型的上下文长度
 tau: 0.35                # 可选：(0, 1) 之间的浮点数，整句重排/采样阈值
@@ -173,6 +173,8 @@ eval:                    # 可选：作者自报的 nova-eval 成绩，导入时
   exact: 0.8298
   strict: 0.7955
 ```
+
+**`arch` 与推理模式：** `arch` 可选 `gpt2`、`llama`、`qwen2`、`qwen3`、`qwen35`。`gpt2` / `llama` 且词表与汉字一一对齐（逐字词表）时走快速的束搜索模式；`qwen2` / `qwen3` / `qwen35` 以及通用 BPE 词表的模型走整句重排模式。两种模式由 Nova 根据 `arch` 与词表自动选择，无需在 manifest 里设置。
 
 **开关默认值：**
 - `model` 插件（无论是内置还是导入）默认**关闭**，不会在导入后自动接管推理，需用户确认并显式启用。

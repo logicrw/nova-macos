@@ -563,8 +563,8 @@ def check_model(m, data, errors):
         errors.append("model.gguf 不是有效的 GGUF 文件（文件头不是 GGUF）")
     if "arch" in m:
         arch = m["arch"] if isinstance(m["arch"], str) else ""
-        if arch not in ("gpt2", "llama"):
-            errors.append(f"arch 只能是 gpt2 或 llama，现在是 {arch}")
+        if arch not in ("gpt2", "llama", "qwen2", "qwen3", "qwen35"):
+            errors.append(f"arch 只能是 gpt2、llama、qwen2、qwen3 或 qwen35，现在是 {arch}")
     if "tokenizer" in m:
         tok = m["tokenizer"] if isinstance(m["tokenizer"], str) else ""
         listed = m.get("files")

@@ -721,8 +721,8 @@ struct NovaPluginCheck {
     }
     if manifest.keys.contains("arch") {
       let arch = manifest["arch"] ?? ""
-      if arch != "gpt2" && arch != "llama" {
-        errors.append("arch 只能是 gpt2 或 llama，现在是 \(arch)")
+      if !["gpt2", "llama", "qwen2", "qwen3", "qwen35"].contains(arch) {
+        errors.append("arch 只能是 gpt2、llama、qwen2、qwen3 或 qwen35，现在是 \(arch)")
       }
     }
     if manifest.keys.contains("tokenizer") {
