@@ -87,7 +87,8 @@ struct SquirrelApp {
           if args[2] == "keymap" {
             window = NovaKeymapWindow.shared.prepare()
           } else if args[2] == "plugins" {
-            window = NovaPluginsWindow.shared.prepare()
+            NovaPluginsLauncher.open()
+            exit(0)
           } else if args[2] == "editor" {
             // 主题编辑器，编辑「跟随系统」下当前深浅色用的那个主题（只在内存里，不存）。
             let id = NovaThemes.selection == NovaThemes.auto ? (NovaThemes.systemDark ? NovaThemes.darkID : NovaThemes.lightID) : NovaThemes.selection
@@ -97,17 +98,14 @@ struct SquirrelApp {
                                                           "help": .help, "advanced": .advanced, "about": .about]
             window = NovaSettingsWindow.shared.prepare(tab: tabs[args[2]] ?? .layout)
           }
-          // NOVA_PREVIEW_STATE=1：只在内存里摆出「换辅助码编译中」和插件页的状态行，看这两块的样子（不写文件、不编译）。
-          // 状态行先设一句再换一句，看改了以后画的是不是新的。
+          // NOVA_PREVIEW_STATE=1：只在内存里摆出「换辅助码编译中」，看这块的样子（不写文件、不编译）。
           if ProcessInfo.processInfo.environment["NOVA_PREVIEW_STATE"] != nil {
             let builder = NovaAuxBuilder.shared
             builder.running = true
             builder.stage = 2
             builder.fraction = 0.42
             builder.elapsed = 6
-            NovaPluginStore.shared.message = "已导入「测试方案」（双拼方案）。"
             spin(0.1)
-            NovaPluginStore.shared.message = "已删除「测试方案」。"
           }
           // 窗口要在屏幕上（工具栏才排版），设成全透明，不会在屏幕上闪一下。
           window.alphaValue = 0

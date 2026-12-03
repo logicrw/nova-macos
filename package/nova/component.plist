@@ -26,5 +26,17 @@
 		<key>BundleOverwriteAction</key>
 		<string>upgrade</string>
 	</dict>
+	<dict>
+		<key>RootRelativeBundlePath</key>
+		<string>NovaSquirrel.app/Contents/Helpers/NovaPlugins.app</string>
+		<key>BundleHasStrictIdentifier</key>
+		<true/>
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<key>BundleIsVersionChecked</key>
+		<false/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+	</dict>
 </array>
 </plist>

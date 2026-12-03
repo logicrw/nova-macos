@@ -1,9 +1,0 @@
-id: fuzzy-south
-type: algebra
-name: 南方模糊音（平翘舌 + 前后鼻音）
-description: zh/z、ch/c、sh/s、an/ang、en/eng、in/ing
-version: 1.0.0
-author: Nova
-license: GPL-3.0
-files:
-  rules.tsv: 7fe5327f7967d96080f9f729e4116fce155acdb495c9c109480702e1c5070ef8

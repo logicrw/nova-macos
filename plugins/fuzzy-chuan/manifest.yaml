@@ -1,9 +1,0 @@
-id: fuzzy-chuan
-type: algebra
-name: 川渝模糊音（n/l + f/h + 平翘舌 + 鼻音）
-description: n/l、f/h、zh/z、ch/c、sh/s、an/ang、en/eng、in/ing
-version: 1.0.0
-author: Nova
-license: GPL-3.0
-files:
-  rules.tsv: c1d240df54ee77941d17328e43a4ddfa79228cb9e764dd31dd24d0b2404fbca3

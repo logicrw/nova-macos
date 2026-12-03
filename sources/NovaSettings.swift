@@ -327,8 +327,8 @@ private final class NovaLayoutPane: NovaSettingsPane {
     stack.addFullWidth(aux)
     stack.addFullWidth(NovaUI.separator())
     stack.addArrangedSubview(NovaUI.hstack([
-      NovaUI.button("管理插件…") { _ in NovaPluginsWindow.shared.show() },
-      NovaUI.label("更多方案在「插件」窗口打开", color: .secondaryLabelColor)
+      NovaUI.button("打开插件中心…") { _ in NovaPluginsLauncher.open() },
+      NovaUI.label("更多方案与辅助码可在「Nova 插件中心」在线安装", color: .secondaryLabelColor)
     ]))
     aux.onResize = { [weak self] in self?.refit() }
     reloadLayouts()
@@ -394,41 +394,28 @@ private final class NovaLayoutPane: NovaSettingsPane {
 // MARK: - 选项
 
 private final class NovaOptionsPane: NovaSettingsPane {
+  private static let coreToggleIDs: Set<String> = ["full_shape", "ascii_punct", "english"]
   private var boxes = [(id: String, button: NSButton)]()
-  private let overviewPopup = NSPopUpButton(frame: .zero, pullsDown: false)
   private let frontend = NovaFrontendSection()
   private var observer: NSObjectProtocol?
 
   override func build() {
-    overviewPopup.onAction { control in
-      if let id = (control as? NSPopUpButton)?.selectedItem?.representedObject as? String,
-         id != NovaOptions.overviewMode {
-        NovaOptions.overviewMode = id
-      }
-    }
-    for mode in NovaOptions.overviewModes {
-      overviewPopup.addItem(withTitle: mode.name)
-      overviewPopup.lastItem?.representedObject = mode.id
-    }
-
-    for toggle in NovaOptions.toggles where !NovaOptions.isFuzzy(toggle.id) {
+    for toggle in NovaOptions.toggles where Self.coreToggleIDs.contains(toggle.id) {
       let id = toggle.id
       let box = NovaUI.checkbox(toggle.name) { NovaOptions.setToggle(id, $0) }
       stack.addArrangedSubview(box)
       boxes.append((id, box))
     }
-    stack.addArrangedSubview(NovaUI.hstack([NovaUI.fixedWidth(NovaUI.label("自动展开备选"), 190),
-                                            NovaUI.fixedWidth(overviewPopup, 220)], alignment: .centerY))
     stack.addFullWidth(NovaUI.separator())
     stack.addFullWidth(frontend)
     stack.addArrangedSubview(NovaUI.label("中英切换：单按 Shift。", color: .secondaryLabelColor))
     stack.addFullWidth(NovaUI.separator())
-    stack.addArrangedSubview(NovaUI.headline("键位与模糊音"))
+    stack.addArrangedSubview(NovaUI.headline("扩展与插件"))
     stack.addArrangedSubview(NovaUI.wrapping(
-      "方言模糊音与候选光标键位（如 Vim 键位）可在「插件」窗口按需启用。",
+      "双拼简拼、邻键/顺序纠错、模糊音、五笔/小众双拼、更多辅助码、键位与模型等扩展均可在「Nova 插件中心」在线一键安装。",
       width: NovaUI.contentWidth, color: .secondaryLabelColor))
-    stack.addArrangedSubview(NovaUI.button("在插件页配置（方言模糊音 / Vim 键位）…") { _ in
-      NovaPluginsWindow.shared.show()
+    stack.addArrangedSubview(NovaUI.button("打开插件中心…") { _ in
+      NovaPluginsLauncher.open()
     })
     refresh()
     observer = NotificationCenter.default.addObserver(forName: NovaOptions.changed, object: nil, queue: .main) { [weak self] _ in
@@ -443,10 +430,6 @@ private final class NovaOptionsPane: NovaSettingsPane {
 
   private func refresh() {
     for box in boxes { box.button.state = NovaOptions.toggle(box.id) ? .on : .off }
-    let mode = NovaOptions.overviewMode
-    if let index = NovaOptions.overviewModes.firstIndex(where: { $0.id == mode }) {
-      overviewPopup.selectItem(at: index)
-    }
     frontend.refresh()
   }
 }

@@ -17,6 +17,7 @@
 --   nova.layout(ctx), nova.sp_to_zrm(str, layout_id), nova.sp_initial(ch, layout_id), nova.sp_keys(layout_id)
 --   nova.commit_text(text)（在 on_key / on_idle 中直接上屏文本）
 --   nova.request_idle(ctx, delay_ms), nova.is_idle(ctx)
+--   nova.set_alt_gate({ auto_show = bool, idle_ms = number }), nova.alt_gate_allow(ctx)
 --   nova.tree.{ blocks(ctx), add_alts(ctx, block_idx, alts, opts) }
 --   nova.now_ms(), nova.random(m, n)
 --
@@ -42,6 +43,7 @@ if not ok_dicts then dicts = nil end
 
 local loaded_stamp = nil
 local plugins = {}
+local active_alt_gate = nil
 local active_timed_out = false
 local active_engine = nil
 local active_ctx = nil
@@ -670,6 +672,53 @@ local function make_nova_api(plugin)
             if not c or not c.get_property or not c.input or c.input == "" then return false end
             return (c:get_property("nova_idle_state") or "") == c.input
         end,
+        set_alt_gate = function(opts)
+            if opts == nil then
+                if active_alt_gate and active_alt_gate.plugin == plugin then
+                    active_alt_gate = nil
+                end
+                return true
+            end
+            if type(opts) ~= "table" then return false end
+            local auto_show = opts.auto_show ~= false
+            local idle_ms = math.floor(tonumber(opts.idle_ms) or 0)
+            if idle_ms < 0 then idle_ms = 0 end
+            if idle_ms > 10000 then idle_ms = 10000 end
+            active_alt_gate = {
+                plugin = plugin,
+                auto_show = auto_show,
+                idle_ms = idle_ms,
+            }
+            return true
+        end,
+        alt_gate_allow = function(ctx)
+            local c = ctx or active_ctx
+            if not c or not c.input or c.input == "" then return false end
+            if c.get_property and (c:get_property("nova_cursor") or "") ~= "" then
+                return true
+            end
+            local gate = active_alt_gate
+            if not gate or (gate.plugin and gate.plugin.disabled) then
+                return true
+            end
+            if not gate.auto_show then
+                return false
+            end
+            if gate.idle_ms <= 0 then
+                return true
+            end
+            if c.get_property and (c:get_property("nova_idle_state") or "") == c.input then
+                return true
+            end
+            if c.set_property then
+                local ms = gate.idle_ms < 50 and 50 or gate.idle_ms
+                local cur = tonumber(c:get_property("nova_idle_ms") or "")
+                if not cur or ms < cur then
+                    c:set_property("nova_idle_ms", tostring(ms))
+                end
+            end
+            return false
+        end,
         tree = tree_proxy,
         now_ms = function()
             return math.floor(os.clock() * 1000)
@@ -815,6 +864,7 @@ function M.sync(ctx)
     end
     loaded_stamp = stamp
     plugins = {}
+    active_alt_gate = nil
     if dirs == "" then return true end
     if quanpin and quanpin.active_layout then
         pcall(quanpin.active_layout, ctx)

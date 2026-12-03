@@ -1,9 +1,0 @@
-id: keymap-vim
-type: keymap
-name: Vim 光标键位
-description: Ctrl+H/L 切换焦点词，Ctrl+J/K 按字母移动光标
-version: 1.0.0
-author: Nova
-license: GPL-3.0
-files:
-  keys.yaml: 5cd63aef7db82409dcea78c421eaaa8c58676f5c0fe8b6d9d585b5445be4839b

@@ -1,9 +1,0 @@
-id: aux-hanxin
-type: aux
-name: 汉心码
-label: 汉心
-version: 1.0.0
-author: amzxyz（万象拼音）
-license: CC-BY-4.0
-homepage: https://github.com/amzxyz/rime-wanxiang
-source: rime-wanxiang v18.2.1 hanxin-fuzhu（scripts/wanxiang/aux_tables.py aux）

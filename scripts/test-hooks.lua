@@ -343,7 +343,7 @@ files:
     check(tree_after:find("转义正常", 1, true) ~= nil, "v2 storage persisted multiline/tab value")
 end
 
--- 7. Official built-in plugins smoke test: game-banter & shuangpin-pro
+-- 7. Split hook plugins: nova.set_alt_gate + nova.alt_gate_allow, multi-plugin add_alts, lookup, commit_text & storage
 do
     rime_api = {
         get_user_data_dir = function() return tmp_root .. "/user_data" end,
@@ -353,36 +353,189 @@ do
     local committed = {}
     env.engine.commit_text = function(_, t) committed[#committed + 1] = t end
 
-    -- game-banter: F8 direct commit + odx candidate list
-    ctx.input = ""
-    ctx:set_property("nova_hooks", "plugins/game-banter/")
+    local dict_dir = tmp_root .. "/dict_fixture/"
+    local gate_dir = tmp_root .. "/gate_plugin/"
+    local abbrev_dir = tmp_root .. "/abbrev_plugin/"
+    local typo_dir = tmp_root .. "/typo_plugin/"
+    local quick_dir = tmp_root .. "/quick_plugin/"
+    mkdir(dict_dir)
+    mkdir(gate_dir)
+    mkdir(abbrev_dir)
+    mkdir(typo_dir)
+    mkdir(quick_dir)
+
+    write_file(dict_dir .. "words.tsv", "你好\tni hao\t500\n")
+
+    write_file(gate_dir .. "manifest.yaml", [[
+id: gate_plugin
+type: hook
+name: Alt Gate Controller
+version: 1.0.0
+author: Nova
+license: MIT
+settings:
+  auto_show: {type: bool, label: "自动展示", default: true}
+  idle_ms: {type: slider, label: "停顿毫秒", min: 0, max: 2000, step: 50, default: 0}
+files:
+  hook.lua: 00
+]])
+    write_file(gate_dir .. "hook.lua", [[
+        nova.set_alt_gate({
+            auto_show = nova.settings.auto_show,
+            idle_ms = nova.settings.idle_ms,
+        })
+        return {}
+    ]])
+
+    write_file(abbrev_dir .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                if not nova.alt_gate_allow(c) then return nil end
+                local raw = nova.layout(c).raw
+                if #raw >= 2 and raw:match("^[a-z]+$") then
+                    local custom = nova.storage.get("abbr:" .. raw)
+                    local list = {}
+                    if custom and custom ~= "" then list[#list + 1] = custom end
+                    list[#list + 1] = raw:upper()
+                    nova.tree.add_alts(c, 1, list)
+                end
+                return nil
+            end,
+            on_commit = function(text, c)
+                if text:match("^[A-Za-z]+$") and text:match("[A-Z]") and text:match("[a-z]") then
+                    nova.storage.set("abbr:" .. text:lower(), text)
+                end
+            end,
+        }
+    ]])
+
+    write_file(typo_dir .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                if not nova.alt_gate_allow(c) then return nil end
+                local hits = nova.lookup("nihk", 4)
+                local alts = {}
+                for _, h in ipairs(hits) do
+                    alts[#alts + 1] = { text = h.text, from = 0, to = #c.input, code = "nihk" }
+                end
+                if #alts > 0 then
+                    nova.tree.add_alts(c, 1, alts)
+                end
+                return nil
+            end,
+        }
+    ]])
+
+    write_file(quick_dir .. "hook.lua", [[
+        local lines = { "稳住别浪，团战能赢！", "集合准备推进！", "注意观察小地图！" }
+        return {
+            on_key = function(key, c)
+                if key.keycode == 0xffc5 then
+                    local last = nova.storage.get("last_line") or lines[1]
+                    nova.commit_text(last)
+                    return true
+                end
+            end,
+            on_translate = function(input)
+                if input == "odx" then
+                    return lines
+                end
+            end,
+            on_commit = function(text)
+                if #text >= 6 then
+                    nova.storage.set("last_line", text)
+                end
+            end,
+        }
+    ]])
+
+    ctx:set_property("nova_dicts", dict_dir)
+    ctx:set_property("nova_user_lua_dir", tmp_root .. "/user_data/")
     ctx:set_property("nova_plugins_gen", "9")
-    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1, "game-banter F8 accepted")
-    check(#committed == 1 and #committed[1] > 6, "game-banter F8 committed witty banter")
+    require("nova_dicts").sync(ctx)
 
-    local gb_out = {}
-    yield = function(c) gb_out[#gb_out + 1] = c end
+    -- 7a. Quick phrase hook: F8 direct commit_text, on_translate, storage persistence
+    ctx.input = ""
+    ctx:set_property("nova_hooks", quick_dir)
+    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1, "quick_plugin F8 accepted")
+    check(#committed == 1 and committed[1] == "稳住别浪，团战能赢！", "quick_plugin F8 committed default line")
+
+    local qp_out = {}
+    yield = function(c) qp_out[#qp_out + 1] = c end
     hooks.translator.func("odx", { _start = 0, _end = 3 }, env)
-    check(#gb_out == 6, "game-banter odx yields 6 candidates")
+    check(#qp_out == 3, "quick_plugin odx yields 3 candidates")
 
-    -- shuangpin-pro: abbreviation + pause gating + 0s immediate mode
-    write_file(tmp_root .. "/user_data/plugin_settings/shuangpin-pro.tsv", "idle_delay\t0.0\n")
+    ctx:fire_commit("自定义快捷短语测试")
+    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1, "quick_plugin F8 after commit accepted")
+    check(committed[#committed] == "自定义快捷短语测试", "quick_plugin persisted last_line in storage")
+
+    local multi_hooks = table.concat({ gate_dir, abbrev_dir, typo_dir }, "\n")
+
+    -- 7b. Alt gate immediate mode (auto_show = true, idle_ms = 0) + multi-plugin add_alts + nova.lookup
     ctx.input = "llm"
     ctx:set_property("nova_qp_raw", "llm")
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_idle_state", "")
+    ctx:set_property("nova_idle_ms", "")
     ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
-    ctx:set_property("nova_hooks", "plugins/shuangpin-pro/")
+    ctx:set_property("nova_hooks", multi_hooks)
     ctx:set_property("nova_plugins_gen", "10")
     yield = function() end
     hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
-    local sp_tree = ctx:get_property("nova_tree") or ""
-    check(sp_tree:find("LLM", 1, true) ~= nil, "shuangpin-pro injected LLM abbreviation into tree")
+    local tree_imm = ctx:get_property("nova_tree") or ""
+    check(tree_imm:find("0oa0\t", 1, true) ~= nil, "immediate mode opened overview flag o")
+    check(tree_imm:find("LLM", 1, true) ~= nil, "abbrev_plugin injected LLM in immediate mode")
+    check(tree_imm:find("你好\031\0313\0310\031nihk", 1, true) ~= nil, "typo_plugin composed lookup alt onto same block")
 
-    -- Remember custom casing on commit ("LlmCustom")
-    ctx:fire_commit("LlmCustom")
+    -- Remember custom mixed-case abbreviation via on_commit + storage
+    ctx:fire_commit("Llm")
     ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
     hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
-    local sp_tree2 = ctx:get_property("nova_tree") or ""
-    check(sp_tree2:find("LlmCustom", 1, true) ~= nil, "shuangpin-pro remembered custom abbreviation from commit")
+    local tree_mem = ctx:get_property("nova_tree") or ""
+    check(tree_mem:find("Llm\031", 1, true) ~= nil, "abbrev_plugin remembered custom mixed-case commit")
+
+    -- 7c. Alt gate pause mode (auto_show = true, idle_ms = 400)
+    write_file(tmp_root .. "/user_data/plugin_settings/gate_plugin.tsv", "auto_show\ttrue\nidle_ms\t400\n")
+    ctx:set_property("nova_plugins_gen", "11")
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_idle_state", "")
+    ctx:set_property("nova_idle_ms", "")
+    ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    check((ctx:get_property("nova_tree") or "") == "0a0\t0\t3\tllm\t老流氓\31", "idle_ms > 0 suppresses alts before pause")
+    check(ctx:get_property("nova_idle_ms") == "400", "alt_gate_allow scheduled 400ms idle timer")
+
+    -- Explicit cursor focus bypasses idle wait immediately
+    ctx:set_property("nova_cursor", "0")
+    ctx:set_property("nova_tree", "0fa0\t0\t3\tllm\t老流氓\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    check((ctx:get_property("nova_tree") or ""):find("LLM", 1, true) ~= nil, "focused block bypasses idle_ms gate")
+
+    -- Clear focus, fire F20 idle timer -> allows multi-plugin alts
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_idle_fired", "1")
+    check(hooks.processor.func({ keycode = 0xffd1 }, env) == 1, "idle F20 accepted for gate")
+    ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    local tree_paused = ctx:get_property("nova_tree") or ""
+    check(tree_paused:find("LLM", 1, true) ~= nil and tree_paused:find("你好", 1, true) ~= nil, "after idle F20 both plugins inject alts")
+
+    -- 7d. Alt gate focus-only mode (auto_show = false)
+    write_file(tmp_root .. "/user_data/plugin_settings/gate_plugin.tsv", "auto_show\tfalse\nidle_ms\t0\n")
+    ctx:set_property("nova_plugins_gen", "12")
+    ctx:set_property("nova_cursor", "")
+    ctx:set_property("nova_idle_state", "llm")
+    ctx:set_property("nova_idle_ms", "")
+    ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    check((ctx:get_property("nova_tree") or "") == "0a0\t0\t3\tllm\t老流氓\31", "auto_show=false blocks alts even when idle")
+    check((ctx:get_property("nova_idle_ms") or "") == "", "auto_show=false does not schedule idle timer")
+
+    ctx:set_property("nova_cursor", "0")
+    ctx:set_property("nova_tree", "0fa0\t0\t3\tllm\t老流氓\31")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    local tree_focus = ctx:get_property("nova_tree") or ""
+    check(tree_focus:find("LLM", 1, true) ~= nil and tree_focus:find("你好", 1, true) ~= nil, "auto_show=false allows alts when block is focused")
 end
 
 hooks.processor.fini(env)

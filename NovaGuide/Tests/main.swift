@@ -49,7 +49,7 @@ let syllables = GuideText.syllables(in: doc)
 expect(syllables.contains("jin") && syllables.contains("jing"), "文案里的音节：\(syllables)")
 let shuangpin = (try? FileManager.default.contentsOfDirectory(atPath: plugins.path))?
   .filter { FileManager.default.fileExists(atPath: plugins.appendingPathComponent("\($0)/keys.tsv").path) }.sorted() ?? []
-expect(shuangpin.count >= 11, "内置双拼插件：\(shuangpin)")
+expect(shuangpin.count >= 4, "内置双拼插件：\(shuangpin)")
 for id in shuangpin {
   let keys = layoutKeys(id)
   for s in syllables {

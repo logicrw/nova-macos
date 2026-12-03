@@ -30,12 +30,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     addObservers()
   }
 
-  // 双击 .novaplugin（Info.plist 里登记的 im.nova.plugin 类型）：打开插件管理窗口，校验后导入。
+  // 双击 .novaplugin（Info.plist 里登记的 im.nova.plugin 类型）：交由 NovaPlugins.app 打开并校验导入。
   func application(_ application: NSApplication, open urls: [URL]) {
     let plugins = urls.filter { ["novaplugin", "zip"].contains($0.pathExtension.lowercased()) || $0.hasDirectoryPath }
     guard !plugins.isEmpty else { return }
-    NovaPluginsWindow.shared.show()
-    for url in plugins { NovaPluginStore.shared.importPlugin(url) }
+    NovaPluginsLauncher.open(importing: plugins)
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -226,6 +225,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
                             object: nil, suspensionBehavior: .deliverImmediately)
     // 使用引导（NovaGuide.app）发来的：选了打法、打开设置的某一页。
     NovaGuideLauncher.observe()
+    // 插件中心（NovaPlugins.app）发来的：导入、卸载、开关或插件设置变化。
+    NovaPluginsLauncher.observe()
   }
 
   @objc func quitRequested(_: Notification) {

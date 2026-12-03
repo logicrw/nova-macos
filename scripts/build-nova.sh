@@ -20,14 +20,15 @@ SS="$APP/Contents/SharedSupport"
 # 使用引导（docs/onboarding.md）：单独的小 app，放在 Contents/Helpers/NovaGuide.app。先跑它的单元测试。
 scripts/test-guide.sh
 scripts/build-guide.sh "$APP"
+scripts/build-plugins-app.sh "$APP"
 
 # Nova 的方案、词库、Lua 和 GPT-2 模型都放进 app 的共享数据目录，用户目录（~/Library/NovaSquirrel）
 # 从空开始，只放用户自己的 *.custom.yaml、用户词库和学到的词。官方带的 luna、terra 这些方案去掉。
 # 词库由 scripts/wanxiang/setup-wanxiang.sh 生成，缓存在 .scratch/wanxiang；NOVA_DICT_DIR 可以换目录。
 # 不用万象语法模型（.gram，420 MB）：它只让整句多对约 0.6%。
 DICT="${NOVA_DICT_DIR:-.scratch/wanxiang}"
-# 辅助码插件（plugins/aux-*）的 aux.tsv 也在这里：自然码、小鹤、墨奇和从万象继承的六种。
-AUX_SCHEMES="zrm flypy moqi hanxin tiger wubi shouyou shyplus wx"
+# 辅助码插件（plugins/aux-*）的 aux.tsv 也在这里：核心内置保留自然码、小鹤、墨奇三种，其余在插件中心在线安装。
+AUX_SCHEMES="zrm flypy moqi"
 for f in nova_wx.dict.yaml nova_wx_jp.dict.yaml aux/nova_wx.base.txt $(for x in $AUX_SCHEMES; do echo "aux/nova_aux_$x.txt"; done); do
   [ -f "$DICT/$f" ] || { echo "没有词库 ${DICT}/${f}。先运行 scripts/wanxiang/setup-wanxiang.sh。"; exit 1; }
 done
@@ -138,6 +139,7 @@ for f in "$APP"/Contents/Frameworks/rime-plugins/*.dylib \
   [ -f "$f" ] && codesign --force --timestamp --options runtime --sign "$IDENTITY" "$f"
 done
 codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/NovaGuide.app"
+codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/NovaPlugins.app"
 codesign --force --timestamp --options runtime \
   --entitlements resources/Squirrel.entitlements --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"

@@ -960,13 +960,13 @@ struct NovaPlugin: Identifiable, Hashable {
     switch type {
     case "shuangpin": return "双拼方案"
     case "aux": return "辅助码"
-    case "table": return "形码方案"
+    case "table": return "码表方案"
     case "dict": return "词库"
-    case "theme": return "主题"
-    case "keymap": return "键位映射"
+    case "theme": return "外观主题"
+    case "keymap": return "按键映射"
     case "phrase": return "短语"
-    case "hook": return "Lua 钩子"
-    case "algebra": return "规则"
+    case "hook": return "功能钩子"
+    case "algebra": return "拼写规则"
     case "model": return "语言模型"
     default: return type
     }
@@ -975,10 +975,7 @@ struct NovaPlugin: Identifiable, Hashable {
 
 enum NovaPlugins {
   /// 内置插件的排列顺序；其余的（用户导入的）按名字排在后面。
-  static let builtinOrder = ["zrm", "flypy", "mspy", "sogou", "abc", "shouda", "ziguang", "pyjj", "guobiao",
-                             "lantian", "daniu", "wubi86",
-                             "aux-zrm", "aux-flypy", "aux-moqi", "aux-hanxin", "aux-tiger", "aux-wubi",
-                             "aux-shouyou", "aux-shyplus", "aux-wx"]
+  static let builtinOrder = ["zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi"]
 
   /// 文件夹里的文件（不含 manifest.yaml）。子文件夹、链接算错误。
   static func readFolder(_ dir: URL) -> (files: [String: Data], manifest: String?, errors: [String]) {
