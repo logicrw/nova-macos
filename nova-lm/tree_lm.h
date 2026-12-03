@@ -1,9 +1,13 @@
-// GPT-2 and Llama (GGUF) prefix-tree scorer on ggml's CPU backend.
+// GPT-2, Llama, Qwen2, Qwen3 (prefix-tree) and Qwen3.5 (hybrid sequential) scorer on ggml's CPU backend.
 //
-// Every tree node is one token with one KV cell; a node attends to its ancestor chain only, so
-// candidates that share a prefix share its computation. flush() runs, in one batch, only the nodes
-// added since the last flush. Scores come from the parent's final hidden state:
-// log p(tok | ancestors) = output[tok] . h(parent) - lse(parent).
+// Dense architectures (gpt2, llama, qwen2, qwen3): every tree node is one token with one KV cell; a node
+// attends to its ancestor chain only, so candidates that share a prefix share its computation. flush() runs,
+// in one batch, only the nodes added since the last flush. Scores come from the parent's final hidden state:
+// log p(tok | ancestors) = output[tok] . h(parent) + output_bias[tok] - lse(parent).
+//
+// Hybrid architecture (qwen35, Gated DeltaNet + Gated Full Attention): recurrent layers cannot share state
+// per tree node, so set_hybrid_context() + score_hybrid_candidates() cache the context and longest common
+// candidate prefix in host snapshots (~3 copies of recurrent state) and evaluate each candidate suffix once.
 #pragma once
 
 #include <cstdlib>
@@ -22,14 +26,14 @@
 #include <gguf.h>
 
 #include <algorithm>
-#include <cstdint>
 #include <cmath>
-#include <map>
-#include <stdexcept>
-#include <utility>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nova_lm {
@@ -106,30 +110,84 @@ class TreeLM {
       int64_t id = gguf_find_key(g, k);
       return id < 0 ? 0 : (int)gguf_get_val_u32(g, id);
     };
-    int64_t ak = gguf_find_key(g, "general.architecture");
-    arch_ = ak < 0 ? "" : gguf_get_val_str(g, ak);
-    if (arch_ != "gpt2" && arch_ != "llama") { gguf_free(g); ggml_free(meta); return false; }
-    auto key = [&](const char *suffix) { return arch_ + "." + suffix; };
-    L_ = u32(key("block_count").c_str());
-    D_ = u32(key("embedding_length").c_str());
-    NH_ = u32(key("attention.head_count").c_str());
-    NKV_ = arch_ == "llama" ? u32("llama.attention.head_count_kv") : NH_;
-    if (!NKV_) NKV_ = NH_;
-    npos_ = u32(key("context_length").c_str());
     auto f32 = [&](const char *k, float fallback) {
       int64_t id = gguf_find_key(g, k);
       return id < 0 ? fallback : gguf_get_val_f32(g, id);
     };
-    rms_eps_ = f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
-    rope_freq_base_ = f32("llama.rope.freq_base", 10000.f);
+    int64_t ak = gguf_find_key(g, "general.architecture");
+    arch_ = ak < 0 ? "" : gguf_get_val_str(g, ak);
+    if (arch_ != "gpt2" && arch_ != "llama" && arch_ != "qwen2" && arch_ != "qwen3" && arch_ != "qwen35") {
+      gguf_free(g);
+      ggml_free(meta);
+      return false;
+    }
+    const bool is_gpt2 = arch_ == "gpt2";
+    is_hybrid_ = arch_ == "qwen35";
+    auto key = [&](const char *suffix) { return arch_ + "." + suffix; };
+    L_ = u32(key("block_count").c_str());
+    D_ = u32(key("embedding_length").c_str());
+    NH_ = u32(key("attention.head_count").c_str());
+    NKV_ = is_gpt2 ? NH_ : u32(key("attention.head_count_kv").c_str());
+    if (!NKV_) NKV_ = NH_;
+    HD_ = is_gpt2 ? (NH_ > 0 ? D_ / NH_ : 0) : u32(key("attention.key_length").c_str());
+    if (!HD_ && NH_ > 0) HD_ = D_ / NH_;
+    q_dim_ = NH_ * HD_;
+    kv_dim_ = NKV_ * HD_;
+    npos_ = u32(key("context_length").c_str());
+    rms_eps_ = f32(key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    const float default_base = arch_ == "qwen35" ? 10000000.f : (arch_ == "qwen2" || arch_ == "qwen3" ? 1000000.f : 10000.f);
+    rope_freq_base_ = f32(key("rope.freq_base").c_str(), default_base);
+    rope_dim_ = is_gpt2 ? 0 : u32(key("rope.dimension_count").c_str());
+    if (!is_gpt2 && !rope_dim_) rope_dim_ = HD_;
+    rope_type_ = arch_ == "llama" ? GGML_ROPE_TYPE_NORMAL : GGML_ROPE_TYPE_NEOX;
+    if (int64_t rtk = gguf_find_key(g, "nova.rope.type"); rtk >= 0 && gguf_get_kv_type(g, rtk) == GGUF_TYPE_STRING) {
+      std::string rt = gguf_get_val_str(g, rtk);
+      if (rt == "neox") rope_type_ = GGML_ROPE_TYPE_NEOX;
+      else if (rt == "normal") rope_type_ = GGML_ROPE_TYPE_NORMAL;
+    }
     int64_t tk = gguf_find_key(g, "tokenizer.ggml.tokens");
-    if (L_ <= 0 || D_ <= 0 || NH_ <= 0 || NKV_ <= 0 || D_ % NH_ || NH_ % NKV_ ||
-        (arch_ == "llama" && (npos_ <= 0 || (D_ / NH_) % 2)) || tk < 0) { gguf_free(g); ggml_free(meta); return false; }
+    if (L_ <= 0 || D_ <= 0 || NH_ <= 0 || NKV_ <= 0 || HD_ <= 0 || NH_ % NKV_ ||
+        (is_gpt2 && D_ % NH_) ||
+        (!is_gpt2 && (npos_ <= 0 || HD_ % 2 || rope_dim_ <= 0 || rope_dim_ > HD_ || rope_dim_ % 2)) ||
+        tk < 0) {
+      gguf_free(g);
+      ggml_free(meta);
+      return false;
+    }
+    is_recr_.assign(L_, false);
+    if (is_hybrid_) {
+      ssm_d_conv_ = u32("qwen35.ssm.conv_kernel");
+      ssm_d_inner_ = u32("qwen35.ssm.inner_size");
+      ssm_d_state_ = u32("qwen35.ssm.state_size");
+      ssm_n_group_ = u32("qwen35.ssm.group_count");
+      ssm_dt_rank_ = u32("qwen35.ssm.time_step_rank");
+      if (ssm_d_conv_ < 2 || ssm_d_state_ <= 0 || ssm_n_group_ <= 0 || ssm_dt_rank_ <= 0 ||
+          ssm_dt_rank_ % ssm_n_group_ != 0 || ssm_d_inner_ != ssm_d_state_ * ssm_dt_rank_) {
+        gguf_free(g);
+        ggml_free(meta);
+        return false;
+      }
+      ssm_conv_dim_ = 2 * ssm_d_state_ * ssm_n_group_ + ssm_d_inner_;
+      int64_t rk = gguf_find_key(g, "qwen35.attention.recurrent_layers");
+      if (rk >= 0 && gguf_get_kv_type(g, rk) == GGUF_TYPE_ARRAY && (int)gguf_get_arr_n(g, rk) >= L_) {
+        auto at = gguf_get_arr_type(g, rk);
+        const void *arr = gguf_get_arr_data(g, rk);
+        for (int l = 0; l < L_; ++l) {
+          if (at == GGUF_TYPE_BOOL) is_recr_[l] = static_cast<const int8_t *>(arr)[l] != 0;
+          else if (at == GGUF_TYPE_UINT32) is_recr_[l] = static_cast<const uint32_t *>(arr)[l] != 0;
+          else if (at == GGUF_TYPE_INT32) is_recr_[l] = static_cast<const int32_t *>(arr)[l] != 0;
+        }
+      } else {
+        int interval = u32("qwen35.full_attention_interval");
+        if (interval <= 0) interval = 4;
+        for (int l = 0; l < L_; ++l) is_recr_[l] = ((l + 1) % interval != 0);
+      }
+    }
     for (size_t i = 0, n = gguf_get_arr_n(g, tk); i < n; i++) tokens_.push_back(gguf_get_arr_str(g, tk, i));
     // Entity head (nova.ent.*) and segmentation head (nova.seg.*), see probs(); a file without one, or with one this
     // code does not know, just has no such head.
     bool ent_meta = false, seg_meta = false;
-    {
+    if (arch_ == "gpt2" || arch_ == "llama") {
       int64_t et = gguf_find_key(g, "nova.ent.tags");
       static const char *kTags[] = {"O", "B-PER", "I-PER", "B-LOC", "I-LOC"};
       ent_meta = et >= 0 && gguf_get_arr_n(g, et) == 5;
@@ -145,23 +203,29 @@ class TreeLM {
     }
 
     int64_t nt = gguf_get_n_tensors(g);
-    ggml_init_params ip{ggml_tensor_overhead() * (nt + 1), nullptr, true};
+    ggml_init_params ip{ggml_tensor_overhead() * (nt + 2 * L_ + 4), nullptr, true};
     wctx_ = ggml_init(ip);
     rctx_ = ggml_init(ip);
     auto is_mm = [](const char *n) {
-      for (const char *s : {"attn_qkv.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
-                            "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
+      for (const char *s : {"attn_qkv.weight", "attn_qkv_gate.weight", "attn_gate.weight",
+                            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                            "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+                            "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", "ssm_out.weight"})
         if (strstr(n, s)) return true;
       return false;
     };
     // Validate the file's original tensors before replacing any group with a fused tensor.
     auto *embedding = ggml_get_tensor(meta, "token_embd.weight");
     V_ = embedding ? (int)embedding->ne[1] : 0;
-    if (arch_ == "gpt2") {
+    if (is_gpt2) {
       auto *positions = ggml_get_tensor(meta, "position_embd.weight");
       npos_ = positions ? (int)positions->ne[1] : 0;
     }
-    if ((int)tokens_.size() != V_ || !validate_weights(meta)) { gguf_free(g); ggml_free(meta); return false; }
+    if ((int)tokens_.size() != V_ || !validate_weights(meta)) {
+      gguf_free(g);
+      ggml_free(meta);
+      return false;
+    }
     struct Upload {
       ggml_tensor *tensor = nullptr, *tied = nullptr;
       std::vector<int64_t> parts;
@@ -180,7 +244,8 @@ class TreeLM {
         if (id < 0) return;
         auto *t = ggml_get_tensor(meta, gguf_get_tensor_name(g, id));
         if (!ggml_is_contiguous(t) || (first && (t->type != first->type || t->ne[0] != first->ne[0] ||
-                                               t->nb[1] != first->nb[1]))) return;
+                                                 t->nb[1] != first->nb[1])))
+          return;
         first = first ? first : t;
         rows += t->ne[1];
         parts.push_back(id);
@@ -191,17 +256,24 @@ class TreeLM {
       bool rp = can_repack_tensor(&probe, repack);
       auto *t = ggml_new_tensor_2d(rp ? rctx_ : wctx_, first->type, first->ne[0], rows);
       ggml_set_name(t, (prefix + name).c_str());
-      if (rp) ++repacked_; else ++plain_;
+      if (rp) ++repacked_;
+      else ++plain_;
       for (int64_t id : parts) {
         fused[id] = true;
         type_bytes[first->type] += ggml_nbytes(ggml_get_tensor(meta, gguf_get_tensor_name(g, id)));
       }
       uploads.push_back({t, nullptr, std::move(parts)});
     };
-    if (arch_ == "llama") for (int l = 0; l < L_; ++l) {
-      const std::string prefix = "blk." + std::to_string(l) + ".";
-      fuse(prefix, "attn_qkv.weight", {"attn_q.weight", "attn_k.weight", "attn_v.weight"});
-      fuse(prefix, "ffn_gate_up.weight", {"ffn_gate.weight", "ffn_up.weight"});
+    if (!is_gpt2) {
+      for (int l = 0; l < L_; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        if (!is_hybrid_ && gguf_find_tensor(g, (prefix + "attn_q.bias").c_str()) < 0 &&
+            gguf_find_tensor(g, (prefix + "attn_k.bias").c_str()) < 0 &&
+            gguf_find_tensor(g, (prefix + "attn_v.bias").c_str()) < 0) {
+          fuse(prefix, "attn_qkv.weight", {"attn_q.weight", "attn_k.weight", "attn_v.weight"});
+        }
+        fuse(prefix, "ffn_gate_up.weight", {"ffn_gate.weight", "ffn_up.weight"});
+      }
     }
     bool has_out = gguf_find_tensor(g, "output.weight") >= 0;
     for (int64_t i = 0; i < nt; i++) {
@@ -210,7 +282,8 @@ class TreeLM {
       ggml_tensor *src = ggml_get_tensor(meta, n);
       bool rp = is_mm(n) && can_repack_tensor(src, repack);
       ggml_tensor *t = ggml_dup_tensor(rp ? rctx_ : wctx_, src);
-      if (rp) ++repacked_; else ++plain_;
+      if (rp) ++repacked_;
+      else ++plain_;
       if (is_mm(n)) type_bytes[src->type] += ggml_nbytes(src);
       ggml_set_name(t, n);
       ggml_tensor *tied = nullptr;
@@ -224,17 +297,25 @@ class TreeLM {
     }
     wbuf_ = ggml_backend_alloc_ctx_tensors(wctx_, be_);
     if (repacked_) rbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(rctx_, repack);
-    if (!wbuf_ || (repacked_ && !rbuf_)) { gguf_free(g); ggml_free(meta); return false; }
+    if (!wbuf_ || (repacked_ && !rbuf_)) {
+      gguf_free(g);
+      ggml_free(meta);
+      return false;
+    }
     // Final guard before any repack set_tensor can dereference tensor->extra.
     for (auto &d : uploads)
       if ((rbuf_ && d.tensor->buffer == rbuf_ && !d.tensor->extra) || (d.tied && !d.tied->extra)) {
-        gguf_free(g); ggml_free(meta); return false;
+        gguf_free(g);
+        ggml_free(meta);
+        return false;
       }
     weight_bytes_ = ggml_backend_buffer_get_size(wbuf_) + (rbuf_ ? ggml_backend_buffer_get_size(rbuf_) : 0);
     size_t dominant = 0;
-    for (auto &entry : type_bytes) if (entry.second > dominant) {
-      dominant = entry.second; quant_ = ggml_type_name(entry.first);
-    }
+    for (auto &entry : type_bytes)
+      if (entry.second > dominant) {
+        dominant = entry.second;
+        quant_ = ggml_type_name(entry.first);
+      }
     FILE *f = fopen(path.c_str(), "rb");
     bool ok = f != nullptr;
     std::vector<char> tmp;
@@ -262,11 +343,12 @@ class TreeLM {
     out_ = W("output.weight");
     if (!out_) out_ = wte_;
     score_out_ = has_out ? out_ : wte_;
-    if (!wte_ || !out_ || (arch_ == "gpt2" && !wpe_)) return false;
+    if (!wte_ || !out_ || (is_gpt2 && !wpe_)) return false;
     V_ = (int)wte_->ne[1];
-    if (arch_ == "gpt2") npos_ = (int)wpe_->ne[1];
+    if (is_gpt2) npos_ = (int)wpe_->ne[1];
     output_norm_ = W("output_norm.weight");
     output_bias_ = W("output_norm.bias");
+    output_head_bias_ = W("output.bias");
     layers_.resize(L_);
     for (int l = 0; l < L_; ++l) {
       auto &w = layers_[l];
@@ -276,16 +358,37 @@ class TreeLM {
       w.attn_bias = get("attn_norm.bias");
       w.qkv = get("attn_qkv.weight");
       w.qkv_bias = get("attn_qkv.bias");
-      w.q = get("attn_q.weight"); w.k = get("attn_k.weight"); w.v = get("attn_v.weight");
+      w.q = get("attn_q.weight");
+      w.k = get("attn_k.weight");
+      w.v = get("attn_v.weight");
+      w.q_bias = get("attn_q.bias");
+      w.k_bias = get("attn_k.bias");
+      w.v_bias = get("attn_v.bias");
+      w.q_norm = get("attn_q_norm.weight");
+      w.k_norm = get("attn_k_norm.weight");
       w.attn_out = get("attn_output.weight");
       w.attn_out_bias = get("attn_output.bias");
-      w.ffn_norm = get("ffn_norm.weight");
+      w.ffn_norm = is_hybrid_ ? get("post_attention_norm.weight") : get("ffn_norm.weight");
+      if (!w.ffn_norm) w.ffn_norm = get("ffn_norm.weight");
       w.ffn_bias = get("ffn_norm.bias");
-      w.gate_up = get("ffn_gate_up.weight"); w.gate = get("ffn_gate.weight");
+      w.gate_up = get("ffn_gate_up.weight");
+      w.gate = get("ffn_gate.weight");
       w.up = get("ffn_up.weight");
       w.up_bias = get("ffn_up.bias");
       w.down = get("ffn_down.weight");
       w.down_bias = get("ffn_down.bias");
+      if (is_hybrid_ && is_recr_[l]) {
+        w.qkv_gate = get("attn_qkv_gate.weight");
+        w.attn_gate = get("attn_gate.weight");
+        w.ssm_conv1d = get("ssm_conv1d.weight");
+        w.ssm_dt = get("ssm_dt.bias");
+        w.ssm_a = get("ssm_a");
+        w.ssm_ba = get("ssm_beta_alpha.weight");
+        w.ssm_beta = get("ssm_beta.weight");
+        w.ssm_alpha = get("ssm_alpha.weight");
+        w.ssm_norm = get("ssm_norm.weight");
+        w.ssm_out = get("ssm_out.weight");
+      }
     }
     ent_.ok = want_ent && ent_meta && bind(ent_, "ent");
     seg_.ok = want_seg && seg_meta && bind(seg_, "seg");
@@ -294,31 +397,58 @@ class TreeLM {
     e_layer_ = ent_.ok ? ent_.layer : seg_.ok ? seg_.layer : 0;
 
     cap_ = cap;
-    tv_.reserve(cap_);
-    pv_.reserve(cap_);
-    // Only 0 and -inf are needed; reserve once so mask construction never allocates in flush().
-    mh_.reserve((size_t)cap_ * cap_);
-    ggml_init_params kp{ggml_tensor_overhead() * (2 * L_ + 1), nullptr, true};
+    hybrid_cap_ = is_hybrid_ ? std::min(std::min(cap_, npos_), 512) : 0;
+    const int kv_cells = is_hybrid_ ? hybrid_cap_ : cap_;
+    tv_.reserve(kv_cells);
+    pv_.reserve(kv_cells);
+    mh_.reserve((size_t)kv_cells * kv_cells);
+    ggml_init_params kp{ggml_tensor_overhead() * (4 * L_ + 4), nullptr, true};
     kctx_ = ggml_init(kp);
+    kc_.assign(L_, nullptr);
+    vc_.assign(L_, nullptr);
+    conv_work_.assign(L_, nullptr);
+    conv_next_.assign(L_, nullptr);
+    ssm_work_.assign(L_, nullptr);
+    ssm_next_.assign(L_, nullptr);
     for (int l = 0; l < L_; l++) {
-      kc_.push_back(ggml_new_tensor_2d(kctx_, GGML_TYPE_F16, NKV_ * (D_ / NH_), cap_));  // [kv_dim, cell]
-      vc_.push_back(ggml_new_tensor_2d(kctx_, GGML_TYPE_F16, NKV_ * (D_ / NH_), cap_));
+      if (is_hybrid_ && is_recr_[l]) {
+        conv_work_[l] = ggml_new_tensor_3d(kctx_, GGML_TYPE_F32, ssm_d_conv_ - 1, ssm_conv_dim_, 1);
+        conv_next_[l] = ggml_new_tensor_3d(kctx_, GGML_TYPE_F32, ssm_d_conv_ - 1, ssm_conv_dim_, 1);
+        ssm_work_[l] = ggml_new_tensor_4d(kctx_, GGML_TYPE_F32, ssm_d_state_, ssm_d_state_, ssm_dt_rank_, 1);
+        ssm_next_[l] = ggml_new_tensor_4d(kctx_, GGML_TYPE_F32, ssm_d_state_, ssm_d_state_, ssm_dt_rank_, 1);
+      } else {
+        kc_[l] = ggml_new_tensor_2d(kctx_, GGML_TYPE_F16, kv_dim_, kv_cells);  // [kv_dim, cell]
+        vc_[l] = ggml_new_tensor_2d(kctx_, GGML_TYPE_F16, kv_dim_, kv_cells);
+      }
     }
     kbuf_ = ggml_backend_alloc_ctx_tensors(kctx_, be_);
     if (!kbuf_) return false;
     kv_bytes_ = ggml_backend_buffer_get_size(kbuf_);
+    if (is_hybrid_) {
+      for (int s = 0; s < 2; ++s) {
+        conv_snap_[s].resize(L_);
+        ssm_snap_[s].resize(L_);
+        for (int l = 0; l < L_; ++l) {
+          if (!is_recr_[l]) continue;
+          conv_snap_[s][l].resize((size_t)(ssm_d_conv_ - 1) * ssm_conv_dim_, 0.f);
+          ssm_snap_[s][l].resize((size_t)ssm_d_state_ * ssm_d_state_ * ssm_dt_rank_, 0.f);
+        }
+      }
+    }
     galloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be_));
-    meta_.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
+    meta_.resize(ggml_tensor_overhead() * (4096 + (size_t)L_ * 256) + ggml_graph_overhead_custom(8192, false));
     row_.resize(D_);
     ebuf_.resize(V_);
     return true;
   }
 
   const std::string &arch() const { return arch_; }
+  bool is_hybrid() const { return is_hybrid_; }
   int n_layer() const { return L_; }
   int d_model() const { return D_; }
   int n_head() const { return NH_; }
   int n_kv_head() const { return NKV_; }
+  int head_dim() const { return HD_; }
   int vocab_size() const { return V_; }
   int repacked_count() const { return repacked_; }
   int plain_count() const { return plain_; }
@@ -336,12 +466,6 @@ class TreeLM {
   // Segmentation head: out[2 * k + 1] is the chance that a block starts at character k (trained for k >= 1).
   bool seg_probs(const std::vector<int> &chain, std::vector<float> *out) { return probs(seg_, 1, chain, out); }
 
-  // A head (entity or segmentation). Per character k of a sentence (chain[k] = flushed node whose token is character k, so the
-  // chain is the sentence's own prefixes): the residual stream after `nova.ent.layer` blocks, LayerNorm without
-  // parameters, e_k; input [e_k, e_k+1, e_k+2, has k+1, has k+2] with a missing state 0; Linear -> GELU -> Linear;
-  // softmax over the head's labels (entity: O, B-PER, I-PER, B-LOC, I-LOC; segmentation: no cut, cut). out[nout * k + t].
-  // The first Linear splits by input block, so each node keeps W_j e (3 x hidden) the first time a head reads it
-  // (proj[slot]) and a character costs three additions.
   bool probs(const Head &hd, int slot, const std::vector<int> &chain, std::vector<float> *out) {
     if (!hd.ok) return false;
     const int n = (int)chain.size(), H = hd.h, ld = 3 * D_ + 2, T = hd.nout;
@@ -389,18 +513,27 @@ class TreeLM {
     }
     return true;
   }
-  int size() const { return (int)nodes_.size(); }
-  int max_pos() const { return npos_; }
+
+  int size() const { return is_hybrid_ ? (int)hybrid_ctx_toks_.size() : (int)nodes_.size(); }
+  int max_pos() const { return is_hybrid_ ? hybrid_cap_ : npos_; }
 
   // Drop every node from `keep` on (their KV cells are reused).
   void truncate(int keep) {
+    if (is_hybrid_) {
+      if (keep == 0) {
+        hybrid_ctx_toks_.clear();
+        hybrid_ctx_ready_ = false;
+      }
+      return;
+    }
     if (keep < 0 || keep > size()) throw std::out_of_range("truncate keep");
     nodes_.resize(keep);
     if (done_ > keep) done_ = keep;
   }
 
-  // parent < 0 starts a root. Returns the node id, or -1 when the tree is full.
+  // parent < 0 starts a root. Returns the node id, or -1 when the tree is full (or hybrid).
   int add(int parent, int tok) {
+    if (is_hybrid_) return -1;
     if ((int)nodes_.size() >= cap_ || parent >= size() || tok < 0 || tok >= V_) return -1;
     int pos = parent < 0 ? 0 : nodes_[parent].pos + 1;
     if (pos >= npos_) return -1;
@@ -410,24 +543,13 @@ class TreeLM {
 
   // log p(tok | node and its ancestors). The node must be flushed.
   float logp(int node, int tok) {
-    if (node < 0 || node >= done_ || tok < 0 || tok >= V_) throw std::out_of_range("logp node/token");
-    const Node &p = nodes_[node];
-    const char *src = (const char *)score_out_->data + (size_t)tok * score_out_->nb[1];
-    if (score_out_->type == GGML_TYPE_F32) memcpy(row_.data(), src, D_ * sizeof(float));
-    else ggml_get_type_traits(score_out_->type)->to_float(src, row_.data(), D_);
-    float s;
-#ifdef __APPLE__
-    vDSP_dotpr(row_.data(), 1, p.h.data(), 1, &s, D_);
-#else
-    double acc = 0;
-    for (int k = 0; k < D_; k++) acc += (double)row_[k] * p.h[k];
-    s = (float)acc;
-#endif
-    return s - p.lse;
+    if (is_hybrid_ || node < 0 || node >= done_ || tok < 0 || tok >= V_) throw std::out_of_range("logp node/token");
+    return score_dot(nodes_[node].h, nodes_[node].lse, tok);
   }
 
-  // Run all nodes added since the last flush.
+  // Run all nodes added since the last flush (dense architectures only).
   void flush() {
+    if (is_hybrid_) return;
     int c0 = done_, n = (int)nodes_.size() - c0, nkv = (int)nodes_.size();
     if (n <= 0) return;
     ggml_init_params cp{meta_.size(), meta_.data(), true};
@@ -438,42 +560,47 @@ class TreeLM {
     ggml_set_input(tok);
     ggml_set_input(pos);
     ggml_set_input(mask);
-    const int hd = D_ / NH_;
+    const bool is_gpt2 = arch_ == "gpt2";
     ggml_tensor *x = ggml_get_rows(ctx, wte_, tok);
-    if (arch_ == "gpt2") x = ggml_add(ctx, x, ggml_get_rows(ctx, wpe_, pos));
+    if (is_gpt2) x = ggml_add(ctx, x, ggml_get_rows(ctx, wpe_, pos));
     ggml_tensor *ent_x = nullptr;
     for (int l = 0; l < L_; l++) {
       const auto &w = layers_[l];
-      if (arch_ == "llama") {
-        const int kv_dim = NKV_ * hd;
+      if (!is_gpt2) {
         ggml_tensor *h = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), w.attn_norm);
         auto rope = [&](ggml_tensor *t) {
-          return ggml_rope_ext(ctx, t, pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, npos_,
+          return ggml_rope_ext(ctx, t, pos, nullptr, rope_dim_, rope_type_, npos_,
                                rope_freq_base_, 1.f, 0.f, 1.f, 0.f, 0.f);
         };
         ggml_tensor *q, *k, *v;
         if (w.qkv) {
           auto *qkv = ggml_mul_mat(ctx, w.qkv, h);
-          // RoPE reads the token stride from nb[2] and produces a contiguous result.
-          q = rope(ggml_view_3d(ctx, qkv, hd, NH_, n, hd * sizeof(float), qkv->nb[1], 0));
-          k = rope(ggml_view_3d(ctx, qkv, hd, NKV_, n, hd * sizeof(float), qkv->nb[1], D_ * sizeof(float)));
-          v = ggml_view_2d(ctx, qkv, kv_dim, n, qkv->nb[1], (D_ + kv_dim) * sizeof(float));
+          q = ggml_view_3d(ctx, qkv, HD_, NH_, n, (size_t)HD_ * sizeof(float), qkv->nb[1], 0);
+          k = ggml_view_3d(ctx, qkv, HD_, NKV_, n, (size_t)HD_ * sizeof(float), qkv->nb[1], (size_t)q_dim_ * sizeof(float));
+          v = ggml_view_2d(ctx, qkv, kv_dim_, n, qkv->nb[1], (size_t)(q_dim_ + kv_dim_) * sizeof(float));
         } else {
-          q = rope(ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.q, h), hd, NH_, n));
-          k = rope(ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.k, h), hd, NKV_, n));
+          ggml_tensor *q2 = ggml_mul_mat(ctx, w.q, h);
+          if (w.q_bias) q2 = ggml_add(ctx, q2, w.q_bias);
+          q = ggml_reshape_3d(ctx, q2, HD_, NH_, n);
+          ggml_tensor *k2 = ggml_mul_mat(ctx, w.k, h);
+          if (w.k_bias) k2 = ggml_add(ctx, k2, w.k_bias);
+          k = ggml_reshape_3d(ctx, k2, HD_, NKV_, n);
           v = ggml_mul_mat(ctx, w.v, h);
+          if (w.v_bias) v = ggml_add(ctx, v, w.v_bias);
         }
-        q = ggml_permute(ctx, q, 0, 2, 1, 3);
-        k = ggml_reshape_2d(ctx, k, kv_dim, n);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, kc_[l], kv_dim, n, kc_[l]->nb[1], c0 * kc_[l]->nb[1])));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, vc_[l], kv_dim, n, vc_[l]->nb[1], c0 * vc_[l]->nb[1])));
-        ggml_tensor *K = ggml_view_3d(ctx, kc_[l], hd, nkv, NKV_, kc_[l]->nb[1], hd * kc_[l]->nb[0], 0);
-        ggml_tensor *Vv = ggml_view_3d(ctx, vc_[l], hd, nkv, NKV_, vc_[l]->nb[1], hd * vc_[l]->nb[0], 0);
-        ggml_tensor *a = ggml_flash_attn_ext(ctx, q, K, Vv, mask, 1.f / std::sqrt((float)hd), 0.f, 0.f);
-        a = ggml_mul_mat(ctx, w.attn_out, ggml_reshape_2d(ctx, a, D_, n));
+        if (w.q_norm) q = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_cont(ctx, q), rms_eps_), w.q_norm);
+        if (w.k_norm) k = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_cont(ctx, k), rms_eps_), w.k_norm);
+        q = ggml_permute(ctx, rope(q), 0, 2, 1, 3);
+        k = ggml_reshape_2d(ctx, rope(k), kv_dim_, n);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, kc_[l], kv_dim_, n, kc_[l]->nb[1], c0 * kc_[l]->nb[1])));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, vc_[l], kv_dim_, n, vc_[l]->nb[1], c0 * vc_[l]->nb[1])));
+        ggml_tensor *K = ggml_view_3d(ctx, kc_[l], HD_, nkv, NKV_, kc_[l]->nb[1], (size_t)HD_ * kc_[l]->nb[0], 0);
+        ggml_tensor *Vv = ggml_view_3d(ctx, vc_[l], HD_, nkv, NKV_, vc_[l]->nb[1], (size_t)HD_ * vc_[l]->nb[0], 0);
+        ggml_tensor *a = ggml_flash_attn_ext(ctx, q, K, Vv, mask, 1.f / std::sqrt((float)HD_), 0.f, 0.f);
+        a = ggml_mul_mat(ctx, w.attn_out, ggml_reshape_2d(ctx, a, q_dim_, n));
+        if (w.attn_out_bias) a = ggml_add(ctx, a, w.attn_out_bias);
         x = ggml_add(ctx, x, a);
         h = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), w.ffn_norm);
-        // ggml_swiglu([gate | up]) = silu(gate) * up, in both supported ggml builds.
         ggml_tensor *gated = w.gate_up ? ggml_swiglu(ctx, ggml_mul_mat(ctx, w.gate_up, h)) :
             ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w.gate, h), ggml_mul_mat(ctx, w.up, h));
         h = ggml_mul_mat(ctx, w.down, gated);
@@ -482,15 +609,14 @@ class TreeLM {
         ggml_tensor *h = ggml_norm(ctx, x, 1e-5f);
         h = ggml_add(ctx, ggml_mul(ctx, h, w.attn_norm), w.attn_bias);
         ggml_tensor *qkv = ggml_add(ctx, ggml_mul_mat(ctx, w.qkv, h), w.qkv_bias);
-        ggml_tensor *k = ggml_view_2d(ctx, qkv, D_, n, qkv->nb[1], D_ * sizeof(float));
-        ggml_tensor *v = ggml_view_2d(ctx, qkv, D_, n, qkv->nb[1], 2 * D_ * sizeof(float));
+        ggml_tensor *k = ggml_view_2d(ctx, qkv, D_, n, qkv->nb[1], (size_t)D_ * sizeof(float));
+        ggml_tensor *v = ggml_view_2d(ctx, qkv, D_, n, qkv->nb[1], (size_t)2 * D_ * sizeof(float));
         ggml_build_forward_expand(gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, kc_[l], D_, n, kc_[l]->nb[1], c0 * kc_[l]->nb[1])));
         ggml_build_forward_expand(gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, vc_[l], D_, n, vc_[l]->nb[1], c0 * vc_[l]->nb[1])));
-        ggml_tensor *q = ggml_permute(ctx, ggml_view_3d(ctx, qkv, hd, NH_, n, hd * sizeof(float), qkv->nb[1], 0), 0, 2, 1, 3);
-        ggml_tensor *K = ggml_view_3d(ctx, kc_[l], hd, nkv, NH_, kc_[l]->nb[1], hd * kc_[l]->nb[0], 0);
-        ggml_tensor *Vv = ggml_view_3d(ctx, vc_[l], hd, nkv, NH_, vc_[l]->nb[1], hd * vc_[l]->nb[0], 0);
-        // CPU flash attention skips -inf mask cells, so cost follows the ancestor chain, not the tree size.
-        ggml_tensor *a = ggml_flash_attn_ext(ctx, q, K, Vv, mask, 1.f / std::sqrt((float)hd), 0.f, 0.f);
+        ggml_tensor *q = ggml_permute(ctx, ggml_view_3d(ctx, qkv, HD_, NH_, n, (size_t)HD_ * sizeof(float), qkv->nb[1], 0), 0, 2, 1, 3);
+        ggml_tensor *K = ggml_view_3d(ctx, kc_[l], HD_, nkv, NH_, kc_[l]->nb[1], (size_t)HD_ * kc_[l]->nb[0], 0);
+        ggml_tensor *Vv = ggml_view_3d(ctx, vc_[l], HD_, nkv, NH_, vc_[l]->nb[1], (size_t)HD_ * vc_[l]->nb[0], 0);
+        ggml_tensor *a = ggml_flash_attn_ext(ctx, q, K, Vv, mask, 1.f / std::sqrt((float)HD_), 0.f, 0.f);
         a = ggml_reshape_2d(ctx, a, D_, n);
         a = ggml_add(ctx, ggml_mul_mat(ctx, w.attn_out, a), w.attn_out_bias);
         x = ggml_add(ctx, x, a);
@@ -505,19 +631,21 @@ class TreeLM {
         ggml_set_output(ent_x);
       }
     }
-    if (arch_ == "llama") x = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), output_norm_);
+    if (!is_gpt2) x = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), output_norm_);
     else {
       x = ggml_norm(ctx, x, 1e-5f);
       x = ggml_add(ctx, ggml_mul(ctx, x, output_norm_), output_bias_);
     }
     ggml_tensor *logits = ggml_mul_mat(ctx, out_, x);
+    if (output_head_bias_) logits = ggml_add(ctx, logits, output_head_bias_);
     ggml_set_output(x);
     ggml_set_output(logits);
     ggml_build_forward_expand(gf, x);
     ggml_build_forward_expand(gf, logits);
     if (ent_x) ggml_build_forward_expand(gf, ent_x);
     if (!ggml_gallocr_alloc_graph(galloc_, gf)) {
-      ggml_free(ctx); throw std::runtime_error("graph allocation failed");
+      ggml_free(ctx);
+      throw std::runtime_error("graph allocation failed");
     }
 
     tv_.resize(n);
@@ -533,7 +661,8 @@ class TreeLM {
     ggml_backend_tensor_set(pos, pv_.data(), 0, n * sizeof(int32_t));
     ggml_backend_tensor_set(mask, mh_.data(), 0, mh_.size() * sizeof(ggml_fp16_t));
     if (ggml_backend_graph_compute(be_, gf) != GGML_STATUS_SUCCESS) {
-      ggml_free(ctx); throw std::runtime_error("graph compute failed");
+      ggml_free(ctx);
+      throw std::runtime_error("graph compute failed");
     }
 
     const float *hx = (const float *)x->data, *lg = (const float *)logits->data;
@@ -544,33 +673,348 @@ class TreeLM {
         const float *ex = (const float *)ent_x->data;
         nd.e.assign(ex + (size_t)r * D_, ex + (size_t)(r + 1) * D_);
       }
-      const float *row = lg + (size_t)r * V_;
-      float mx, sum, neg;
-#ifdef __APPLE__
-      vDSP_maxv(row, 1, &mx, V_);
-      neg = -mx;
-      vDSP_vsadd(row, 1, &neg, ebuf_.data(), 1, V_);
-      int nv = V_;
-      vvexpf(ebuf_.data(), ebuf_.data(), &nv);
-      vDSP_sve(ebuf_.data(), 1, &sum, V_);
-#else
-      mx = row[0];
-      for (int k = 1; k < V_; k++) mx = std::max(mx, row[k]);
-      neg = -mx;
-      double acc = 0;
-      for (int k = 0; k < V_; k++) {
-        ebuf_[k] = std::exp(row[k] + neg);
-        acc += ebuf_[k];
-      }
-      sum = (float)acc;
-#endif
-      nd.lse = mx + std::log(sum);
+      nd.lse = compute_lse(lg + (size_t)r * V_);
     }
     ggml_free(ctx);
     done_ = nkv;
   }
 
+  // Hybrid sequential API (qwen35).
+  // Caches context tokens in snapshot slot 0; idempotent when ctx_toks is unchanged.
+  bool set_hybrid_context(const std::vector<int> &ctx_toks) {
+    if (!is_hybrid_ || ctx_toks.empty() || (int)ctx_toks.size() >= hybrid_cap_) return false;
+    for (int t : ctx_toks)
+      if (t < 0 || t >= V_) return false;
+    if (hybrid_ctx_ready_ && ctx_toks == hybrid_ctx_toks_) return true;
+    zero_hybrid_work();
+    std::vector<std::vector<float>> hs;
+    std::vector<float> lses;
+    if (!run_qwen35_seq(ctx_toks, 0, true, &hs, &lses)) {
+      hybrid_ctx_ready_ = false;
+      return false;
+    }
+    save_hybrid_slot(0);
+    hybrid_ctx_toks_ = ctx_toks;
+    hybrid_ctx_h_ = std::move(hs.back());
+    hybrid_ctx_lse_ = lses.back();
+    hybrid_ctx_ready_ = true;
+    return true;
+  }
+
+  // Score each candidate token sequence given the cached hybrid context:
+  // out[i] = sum_{k=0..m-1} log p(cands[i][k] | context, cands[i][0..k-1]).
+  bool score_hybrid_candidates(const std::vector<std::vector<int>> &cands, std::vector<float> *out) {
+    if (!is_hybrid_ || !hybrid_ctx_ready_ || !out) return false;
+    out->assign(cands.size(), 0.f);
+    if (cands.empty()) return true;
+    const int ctx_len = (int)hybrid_ctx_toks_.size();
+    for (const auto &c : cands) {
+      if (ctx_len + (int)c.size() > hybrid_cap_) return false;
+      for (int t : c)
+        if (t < 0 || t >= V_) return false;
+    }
+
+    // Longest common prefix of tokens that actually need forward steps (i.e. up to min_len - 1).
+    size_t lcp_run = 0;
+    if (cands.size() >= 2) {
+      size_t min_len = cands[0].size();
+      for (const auto &c : cands) min_len = std::min(min_len, c.size());
+      if (min_len >= 2) {
+        size_t limit = min_len - 1;
+        while (lcp_run < limit) {
+          int t0 = cands[0][lcp_run];
+          bool same = true;
+          for (size_t i = 1; i < cands.size(); ++i)
+            if (cands[i][lcp_run] != t0) { same = false; break; }
+          if (!same) break;
+          ++lcp_run;
+        }
+      }
+    }
+
+    int base_slot = 0;
+    float base_lp = 0.f;
+    std::vector<float> base_h = hybrid_ctx_h_;
+    float base_lse = hybrid_ctx_lse_;
+    if (lcp_run > 0) {
+      load_hybrid_slot(0);
+      std::vector<int> prefix(cands[0].begin(), cands[0].begin() + lcp_run);
+      std::vector<std::vector<float>> hs;
+      std::vector<float> lses;
+      if (!run_qwen35_seq(prefix, ctx_len, false, &hs, &lses)) return false;
+      base_lp += score_dot(hybrid_ctx_h_, hybrid_ctx_lse_, prefix[0]);
+      for (size_t k = 1; k < lcp_run; ++k) base_lp += score_dot(hs[k - 1], lses[k - 1], prefix[k]);
+      save_hybrid_slot(1);
+      base_slot = 1;
+      base_h = std::move(hs.back());
+      base_lse = lses.back();
+    }
+
+    for (size_t i = 0; i < cands.size(); ++i) {
+      const auto &c = cands[i];
+      if (c.empty()) { (*out)[i] = 0.f; continue; }
+      float total = base_lp;
+      // Score token at index lcp_run using base_h / base_lse.
+      total += score_dot(base_h, base_lse, c[lcp_run]);
+      if (c.size() > lcp_run + 1) {
+        // Need forward passes for c[lcp_run .. c.size() - 2] to predict c[lcp_run + 1 .. c.size() - 1].
+        load_hybrid_slot(base_slot);
+        std::vector<int> suffix(c.begin() + lcp_run, c.end() - 1);
+        std::vector<std::vector<float>> hs;
+        std::vector<float> lses;
+        if (!run_qwen35_seq(suffix, ctx_len + (int)lcp_run, false, &hs, &lses)) return false;
+        for (size_t k = 0; k < suffix.size(); ++k) total += score_dot(hs[k], lses[k], c[lcp_run + 1 + k]);
+      }
+      (*out)[i] = total;
+    }
+    return true;
+  }
+
  private:
+  float score_dot(const std::vector<float> &h, float lse, int tok) {
+    const char *src = (const char *)score_out_->data + (size_t)tok * score_out_->nb[1];
+    if (score_out_->type == GGML_TYPE_F32) memcpy(row_.data(), src, D_ * sizeof(float));
+    else ggml_get_type_traits(score_out_->type)->to_float(src, row_.data(), D_);
+    float s;
+#ifdef __APPLE__
+    vDSP_dotpr(row_.data(), 1, h.data(), 1, &s, D_);
+#else
+    double acc = 0;
+    for (int k = 0; k < D_; k++) acc += (double)row_[k] * h[k];
+    s = (float)acc;
+#endif
+    if (output_head_bias_) s += ((const float *)output_head_bias_->data)[tok];
+    return s - lse;
+  }
+
+  float compute_lse(const float *row) {
+    float mx, sum, neg;
+#ifdef __APPLE__
+    vDSP_maxv(row, 1, &mx, V_);
+    neg = -mx;
+    vDSP_vsadd(row, 1, &neg, ebuf_.data(), 1, V_);
+    int nv = V_;
+    vvexpf(ebuf_.data(), ebuf_.data(), &nv);
+    vDSP_sve(ebuf_.data(), 1, &sum, V_);
+#else
+    mx = row[0];
+    for (int k = 1; k < V_; k++) mx = std::max(mx, row[k]);
+    neg = -mx;
+    double acc = 0;
+    for (int k = 0; k < V_; k++) {
+      ebuf_[k] = std::exp(row[k] + neg);
+      acc += ebuf_[k];
+    }
+    sum = (float)acc;
+#endif
+    return mx + std::log(sum);
+  }
+
+  void zero_hybrid_work() {
+    for (int l = 0; l < L_; ++l) {
+      if (!is_recr_[l]) continue;
+      std::fill(conv_snap_[0][l].begin(), conv_snap_[0][l].end(), 0.f);
+      std::fill(ssm_snap_[0][l].begin(), ssm_snap_[0][l].end(), 0.f);
+      ggml_backend_tensor_set(conv_work_[l], conv_snap_[0][l].data(), 0, ggml_nbytes(conv_work_[l]));
+      ggml_backend_tensor_set(ssm_work_[l], ssm_snap_[0][l].data(), 0, ggml_nbytes(ssm_work_[l]));
+    }
+  }
+
+  void save_hybrid_slot(int slot) {
+    for (int l = 0; l < L_; ++l) {
+      if (!is_recr_[l]) continue;
+      ggml_backend_tensor_get(conv_work_[l], conv_snap_[slot][l].data(), 0, ggml_nbytes(conv_work_[l]));
+      ggml_backend_tensor_get(ssm_work_[l], ssm_snap_[slot][l].data(), 0, ggml_nbytes(ssm_work_[l]));
+    }
+  }
+
+  void load_hybrid_slot(int slot) {
+    for (int l = 0; l < L_; ++l) {
+      if (!is_recr_[l]) continue;
+      ggml_backend_tensor_set(conv_work_[l], conv_snap_[slot][l].data(), 0, ggml_nbytes(conv_work_[l]));
+      ggml_backend_tensor_set(ssm_work_[l], ssm_snap_[slot][l].data(), 0, ggml_nbytes(ssm_work_[l]));
+    }
+  }
+
+  bool run_qwen35_seq(const std::vector<int> &toks, int pos0, bool only_last_logits,
+                      std::vector<std::vector<float>> *out_h, std::vector<float> *out_lse) {
+    const int n = (int)toks.size();
+    const int nkv = pos0 + n;
+    if (n <= 0 || nkv > hybrid_cap_) return false;
+    ggml_init_params cp{meta_.size(), meta_.data(), true};
+    ggml_context *ctx = ggml_init(cp);
+    ggml_cgraph *gf = ggml_new_graph_custom(ctx, 8192, false);
+    ggml_tensor *tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+    ggml_tensor *pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+    ggml_tensor *mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nkv, n);
+    ggml_set_input(tok);
+    ggml_set_input(pos);
+    ggml_set_input(mask);
+
+    auto rope = [&](ggml_tensor *t) {
+      return ggml_rope_ext(ctx, t, pos, nullptr, rope_dim_, GGML_ROPE_TYPE_NEOX, npos_,
+                           rope_freq_base_, 1.f, 0.f, 1.f, 0.f, 0.f);
+    };
+    const int S = ssm_d_state_, HK = ssm_n_group_, HV = ssm_dt_rank_;
+    ggml_tensor *x = ggml_get_rows(ctx, wte_, tok);
+
+    for (int l = 0; l < L_; ++l) {
+      const auto &w = layers_[l];
+      ggml_tensor *h = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), w.attn_norm);
+      ggml_tensor *a = nullptr;
+      if (is_recr_[l]) {
+        ggml_tensor *qkv_mixed = nullptr, *z = nullptr;
+        if (w.qkv_gate) {
+          ggml_tensor *qkvz = ggml_mul_mat(ctx, w.qkv_gate, h);
+          qkv_mixed = ggml_cont(ctx, ggml_view_3d(ctx, qkvz, ssm_conv_dim_, n, 1,
+                                                  qkvz->nb[1], qkvz->nb[1] * n, 0));
+          z = ggml_cont(ctx, ggml_view_2d(ctx, qkvz, ssm_d_inner_, n,
+                                          qkvz->nb[1], (size_t)ssm_conv_dim_ * sizeof(float)));
+        } else {
+          qkv_mixed = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.qkv, h), ssm_conv_dim_, n, 1);
+          z = ggml_mul_mat(ctx, w.attn_gate, h);
+        }
+        ggml_tensor *beta = nullptr, *alpha = nullptr;
+        if (w.ssm_ba) {
+          ggml_tensor *ba = ggml_mul_mat(ctx, w.ssm_ba, h);
+          beta = ggml_cont(ctx, ggml_view_4d(ctx, ba, 1, HV, n, 1,
+                                             sizeof(float), ba->nb[1], ba->nb[1] * n, 0));
+          alpha = ggml_cont(ctx, ggml_view_3d(ctx, ba, HV, n, 1,
+                                              ba->nb[1], ba->nb[1] * n, (size_t)HV * sizeof(float)));
+        } else {
+          beta = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, w.ssm_beta, h), 1, HV, n, 1);
+          alpha = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.ssm_alpha, h), HV, n, 1);
+        }
+        beta = ggml_sigmoid(ctx, beta);
+        ggml_tensor *g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, w.ssm_dt)), w.ssm_a);
+        g = ggml_reshape_4d(ctx, g, 1, HV, n, 1);
+
+        ggml_tensor *qkv_t = ggml_cont(ctx, ggml_transpose(ctx, qkv_mixed));  // [n, conv_dim, 1]
+        ggml_tensor *conv_in = ggml_concat(ctx, conv_work_[l], qkv_t, 0);    // [d_conv - 1 + n, conv_dim, 1]
+        ggml_tensor *conv_tail = ggml_view_3d(ctx, conv_in, ssm_d_conv_ - 1, ssm_conv_dim_, 1,
+                                              conv_in->nb[1], conv_in->nb[2], (size_t)n * sizeof(float));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, conv_tail), conv_next_[l]));
+
+        ggml_tensor *conv_out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, w.ssm_conv1d));  // [conv_dim, n, 1]
+        const size_t nb1 = conv_out->nb[1];
+        ggml_tensor *q_conv = ggml_cont(ctx, ggml_view_4d(ctx, conv_out, S, HK, n, 1,
+                                                          (size_t)S * sizeof(float), nb1, nb1 * n, 0));
+        ggml_tensor *k_conv = ggml_cont(ctx, ggml_view_4d(ctx, conv_out, S, HK, n, 1,
+                                                          (size_t)S * sizeof(float), nb1, nb1 * n,
+                                                          (size_t)S * HK * sizeof(float)));
+        ggml_tensor *v_conv = ggml_cont(ctx, ggml_view_4d(ctx, conv_out, S, HV, n, 1,
+                                                          (size_t)S * sizeof(float), nb1, nb1 * n,
+                                                          (size_t)2 * S * HK * sizeof(float)));
+        // L2 norm matching llama.cpp build_gdn_l2_norm: scale(rms_norm(x, eps / S), 1 / sqrt(S)).
+        const float l2_eps = rms_eps_ / (float)S;
+        const float inv_sqrt_s = 1.f / std::sqrt((float)S);
+        q_conv = ggml_scale(ctx, ggml_rms_norm(ctx, q_conv, l2_eps), inv_sqrt_s);
+        k_conv = ggml_scale(ctx, ggml_rms_norm(ctx, k_conv, l2_eps), inv_sqrt_s);
+
+        ggml_tensor *gdn = ggml_gated_delta_net(ctx, q_conv, k_conv, v_conv, g, beta, ssm_work_[l], 1);
+        ggml_tensor *attn_out = ggml_view_4d(ctx, gdn, S, HV, n, 1,
+                                             (size_t)S * sizeof(float),
+                                             (size_t)S * HV * sizeof(float),
+                                             (size_t)S * HV * n * sizeof(float), 0);
+        ggml_tensor *new_state = ggml_view_4d(ctx, gdn, S, S, HV, 1,
+                                              (size_t)S * sizeof(float),
+                                              (size_t)S * S * sizeof(float),
+                                              (size_t)S * S * HV * sizeof(float),
+                                              (size_t)S * HV * n * sizeof(float));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ssm_next_[l]));
+
+        ggml_tensor *z4 = ggml_reshape_4d(ctx, z, S, HV, n, 1);
+        ggml_tensor *normed = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_cont(ctx, attn_out), rms_eps_), w.ssm_norm);
+        normed = ggml_mul(ctx, normed, ggml_silu(ctx, z4));
+        a = ggml_mul_mat(ctx, w.ssm_out, ggml_reshape_2d(ctx, normed, ssm_d_inner_, n));
+      } else {
+        ggml_tensor *q_full = nullptr, *k = nullptr, *v = nullptr;
+        if (w.qkv) {
+          ggml_tensor *qkv = ggml_mul_mat(ctx, w.qkv, h);
+          q_full = ggml_cont(ctx, ggml_view_2d(ctx, qkv, 2 * q_dim_, n, qkv->nb[1], 0));
+          k = ggml_cont(ctx, ggml_view_2d(ctx, qkv, kv_dim_, n, qkv->nb[1], (size_t)2 * q_dim_ * sizeof(float)));
+          v = ggml_cont(ctx, ggml_view_2d(ctx, qkv, kv_dim_, n, qkv->nb[1], (size_t)(2 * q_dim_ + kv_dim_) * sizeof(float)));
+        } else {
+          q_full = ggml_mul_mat(ctx, w.q, h);
+          k = ggml_mul_mat(ctx, w.k, h);
+          v = ggml_mul_mat(ctx, w.v, h);
+        }
+        // q_full packs [q_h(HD), gate_h(HD)] interleaved per head.
+        const size_t q_nb1 = (size_t)2 * HD_ * sizeof(float);
+        const size_t q_nb2 = (size_t)2 * HD_ * NH_ * sizeof(float);
+        ggml_tensor *q = ggml_cont(ctx, ggml_view_3d(ctx, q_full, HD_, NH_, n, q_nb1, q_nb2, 0));
+        ggml_tensor *gate = ggml_cont_2d(ctx, ggml_view_3d(ctx, q_full, HD_, NH_, n, q_nb1, q_nb2,
+                                                           (size_t)HD_ * sizeof(float)), q_dim_, n);
+        q = ggml_mul(ctx, ggml_rms_norm(ctx, q, rms_eps_), w.q_norm);
+        k = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, k, HD_, NKV_, n), rms_eps_), w.k_norm);
+        q = ggml_permute(ctx, rope(q), 0, 2, 1, 3);
+        k = ggml_reshape_2d(ctx, rope(k), kv_dim_, n);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, kc_[l], kv_dim_, n, kc_[l]->nb[1], pos0 * kc_[l]->nb[1])));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, vc_[l], kv_dim_, n, vc_[l]->nb[1], pos0 * vc_[l]->nb[1])));
+        ggml_tensor *K = ggml_view_3d(ctx, kc_[l], HD_, nkv, NKV_, kc_[l]->nb[1], (size_t)HD_ * kc_[l]->nb[0], 0);
+        ggml_tensor *Vv = ggml_view_3d(ctx, vc_[l], HD_, nkv, NKV_, vc_[l]->nb[1], (size_t)HD_ * vc_[l]->nb[0], 0);
+        a = ggml_flash_attn_ext(ctx, q, K, Vv, mask, 1.f / std::sqrt((float)HD_), 0.f, 0.f);
+        a = ggml_reshape_2d(ctx, a, q_dim_, n);
+        a = ggml_mul(ctx, a, ggml_sigmoid(ctx, gate));
+        a = ggml_mul_mat(ctx, w.attn_out, a);
+      }
+      x = ggml_add(ctx, x, a);
+      h = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), w.ffn_norm);
+      ggml_tensor *gated = w.gate_up ? ggml_swiglu(ctx, ggml_mul_mat(ctx, w.gate_up, h)) :
+          ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w.gate, h), ggml_mul_mat(ctx, w.up, h));
+      x = ggml_add(ctx, x, ggml_mul_mat(ctx, w.down, gated));
+    }
+
+    x = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps_), output_norm_);
+    const int n_out = only_last_logits ? 1 : n;
+    ggml_tensor *x_out = only_last_logits
+        ? ggml_cont(ctx, ggml_view_2d(ctx, x, D_, 1, x->nb[1], (size_t)(n - 1) * x->nb[1]))
+        : x;
+    ggml_tensor *logits = ggml_mul_mat(ctx, out_, x_out);
+    ggml_set_output(x_out);
+    ggml_set_output(logits);
+    ggml_build_forward_expand(gf, x_out);
+    ggml_build_forward_expand(gf, logits);
+    if (!ggml_gallocr_alloc_graph(galloc_, gf)) {
+      ggml_free(ctx);
+      return false;
+    }
+
+    tv_.resize(n);
+    pv_.resize(n);
+    mh_.resize((size_t)nkv * n);
+    std::fill(mh_.begin(), mh_.end(), ggml_fp32_to_fp16(-INFINITY));
+    for (int r = 0; r < n; ++r) {
+      tv_[r] = toks[r];
+      pv_[r] = pos0 + r;
+      for (int c = 0; c <= pos0 + r; ++c) mh_[(size_t)r * nkv + c] = 0;
+    }
+    ggml_backend_tensor_set(tok, tv_.data(), 0, n * sizeof(int32_t));
+    ggml_backend_tensor_set(pos, pv_.data(), 0, n * sizeof(int32_t));
+    ggml_backend_tensor_set(mask, mh_.data(), 0, mh_.size() * sizeof(ggml_fp16_t));
+    if (ggml_backend_graph_compute(be_, gf) != GGML_STATUS_SUCCESS) {
+      ggml_free(ctx);
+      return false;
+    }
+
+    // Advance recurrent working states from output buffers.
+    for (int l = 0; l < L_; ++l) {
+      if (!is_recr_[l]) continue;
+      ggml_backend_tensor_copy(conv_next_[l], conv_work_[l]);
+      ggml_backend_tensor_copy(ssm_next_[l], ssm_work_[l]);
+    }
+
+    out_h->resize(n_out);
+    out_lse->resize(n_out);
+    const float *hx = (const float *)x_out->data, *lg = (const float *)logits->data;
+    for (int r = 0; r < n_out; ++r) {
+      (*out_h)[r].assign(hx + (size_t)r * D_, hx + (size_t)(r + 1) * D_);
+      (*out_lse)[r] = compute_lse(lg + (size_t)r * V_);
+    }
+    ggml_free(ctx);
+    return true;
+  }
+
   static void load_cpu_backend(const std::string &backend_dir) {
     if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) return;
     namespace fs = std::filesystem;
@@ -591,8 +1035,6 @@ class TreeLM {
     }
     fs::path best, base;
     int best_score = 0;
-    // Match ggml's runtime CPU scoring, retaining only the best compatible DSO.
-    // Loading every CPU variant would register multiple devices in directory order.
     for (const auto &dir : dirs) {
       std::error_code ec;
       fs::directory_iterator it(dir, ec), end;
@@ -633,8 +1075,6 @@ class TreeLM {
 
   static bool can_repack_tensor(const ggml_tensor *src, ggml_backend_buffer_type_t buft) {
     if (!buft || !can_repack_type(src->type)) return false;
-    // The allowlist alone is insufficient: support also depends on shape and backend build.
-    // Probe init_tensor without uploading data; a null extra must stay in the plain buffer.
     auto probe_buf = ggml_backend_buft_alloc_buffer(buft, 64);
     if (!probe_buf) return false;
     ggml_tensor probe = *src;
@@ -652,26 +1092,69 @@ class TreeLM {
       auto *t = get(name.c_str());
       return t && t->ne[0] == a && t->ne[1] == b && t->ne[2] == 1 && t->ne[3] == 1;
     };
+    auto opt_shape = [&](const std::string &name, int64_t a, int64_t b = 1) {
+      auto *t = get(name.c_str());
+      return !t || (t->ne[0] == a && t->ne[1] == b && t->ne[2] == 1 && t->ne[3] == 1);
+    };
     if (!shape("token_embd.weight", D_, V_) || !output || output->ne[0] != D_ || output->ne[1] != V_ ||
-        !shape("output_norm.weight", D_)) return false;
+        !shape("output_norm.weight", D_) || !opt_shape("output.bias", V_)) return false;
     if (arch_ == "gpt2" && (!shape("position_embd.weight", D_, npos_) || !shape("output_norm.bias", D_))) return false;
-    const int kd = NKV_ * (D_ / NH_);
     for (int l = 0; l < L_; ++l) {
       std::string p = "blk." + std::to_string(l) + ".";
-      for (auto s : {"attn_norm", "ffn_norm"}) {
-        if (!shape(p + s + ".weight", D_)) return false;
-        if (arch_ == "gpt2" && !shape(p + s + ".bias", D_)) return false;
-      }
+      if (!shape(p + "attn_norm.weight", D_)) return false;
+      if (arch_ == "gpt2" && !shape(p + "attn_norm.bias", D_)) return false;
+      const bool has_post = get((p + "post_attention_norm.weight").c_str()) != nullptr;
+      const std::string ffn_norm = is_hybrid_ && has_post ? "post_attention_norm" : "ffn_norm";
+      if (!shape(p + ffn_norm + ".weight", D_)) return false;
+      if (arch_ == "gpt2" && !shape(p + "ffn_norm.bias", D_)) return false;
+
       auto *up = get((p + "ffn_up.weight").c_str());
       if (!up || !shape(p + "ffn_up.weight", D_, up->ne[1]) ||
-          !shape(p + "ffn_down.weight", up->ne[1], D_) || !shape(p + "attn_output.weight", D_, D_)) return false;
-      if (arch_ == "llama") {
-        if (!shape(p + "attn_q.weight", D_, D_) || !shape(p + "attn_k.weight", D_, kd) ||
-            !shape(p + "attn_v.weight", D_, kd) || !shape(p + "ffn_gate.weight", D_, up->ne[1])) return false;
+          !shape(p + "ffn_down.weight", up->ne[1], D_)) return false;
+
+      if (arch_ == "gpt2") {
+        if (!shape(p + "attn_output.weight", D_, D_) || !shape(p + "attn_qkv.weight", D_, 3 * D_) ||
+            !shape(p + "attn_qkv.bias", 3 * D_) || !shape(p + "attn_output.bias", D_) ||
+            !shape(p + "ffn_up.bias", up->ne[1]) || !shape(p + "ffn_down.bias", D_)) return false;
+      } else if (is_hybrid_) {
+        if (!shape(p + "ffn_gate.weight", D_, up->ne[1])) return false;
+        if (is_recr_[l]) {
+          bool ok_qkvz = shape(p + "attn_qkv_gate.weight", D_, ssm_conv_dim_ + ssm_d_inner_) ||
+                         (shape(p + "attn_qkv.weight", D_, ssm_conv_dim_) &&
+                          shape(p + "attn_gate.weight", D_, ssm_d_inner_));
+          bool ok_ba = shape(p + "ssm_beta_alpha.weight", D_, 2 * ssm_dt_rank_) ||
+                       (shape(p + "ssm_beta.weight", D_, ssm_dt_rank_) &&
+                        shape(p + "ssm_alpha.weight", D_, ssm_dt_rank_));
+          auto *conv = get((p + "ssm_conv1d.weight").c_str());
+          auto *dt = get((p + "ssm_dt.bias").c_str());
+          auto *a = get((p + "ssm_a").c_str());
+          auto *sn = get((p + "ssm_norm.weight").c_str());
+          if (!ok_qkvz || !ok_ba ||
+              !shape(p + "ssm_conv1d.weight", ssm_d_conv_, ssm_conv_dim_) ||
+              !shape(p + "ssm_dt.bias", ssm_dt_rank_) || !shape(p + "ssm_a", ssm_dt_rank_) ||
+              !shape(p + "ssm_norm.weight", ssm_d_state_) || !shape(p + "ssm_out.weight", ssm_d_inner_, D_) ||
+              conv->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 ||
+              sn->type != GGML_TYPE_F32) return false;
+        } else {
+          bool ok_qkv = shape(p + "attn_qkv.weight", D_, 2 * q_dim_ + 2 * kv_dim_) ||
+                        (shape(p + "attn_q.weight", D_, 2 * q_dim_) &&
+                         shape(p + "attn_k.weight", D_, kv_dim_) &&
+                         shape(p + "attn_v.weight", D_, kv_dim_));
+          if (!ok_qkv || !shape(p + "attn_output.weight", q_dim_, D_) ||
+              !shape(p + "attn_q_norm.weight", HD_) || !shape(p + "attn_k_norm.weight", HD_)) return false;
+        }
       } else {
-        if (!shape(p + "attn_qkv.weight", D_, 3 * D_) || !shape(p + "attn_qkv.bias", 3 * D_) ||
-            !shape(p + "attn_output.bias", D_) || !shape(p + "ffn_up.bias", up->ne[1]) ||
-            !shape(p + "ffn_down.bias", D_)) return false;
+        // llama, qwen2, qwen3
+        bool ok_qkv = shape(p + "attn_qkv.weight", D_, q_dim_ + 2 * kv_dim_) ||
+                      (shape(p + "attn_q.weight", D_, q_dim_) &&
+                       shape(p + "attn_k.weight", D_, kv_dim_) &&
+                       shape(p + "attn_v.weight", D_, kv_dim_));
+        if (!ok_qkv || !shape(p + "attn_output.weight", q_dim_, D_) ||
+            !shape(p + "ffn_gate.weight", D_, up->ne[1]) ||
+            !opt_shape(p + "attn_q.bias", q_dim_) || !opt_shape(p + "attn_k.bias", kv_dim_) ||
+            !opt_shape(p + "attn_v.bias", kv_dim_) || !opt_shape(p + "attn_output.bias", D_)) return false;
+        if (arch_ == "qwen3" && (!shape(p + "attn_q_norm.weight", HD_) || !shape(p + "attn_k_norm.weight", HD_)))
+          return false;
       }
     }
     return true;
@@ -688,6 +1171,8 @@ class TreeLM {
     ggml_tensor *qkv = nullptr;
     ggml_tensor *qkv_bias = nullptr;
     ggml_tensor *q = nullptr, *k = nullptr, *v = nullptr;
+    ggml_tensor *q_bias = nullptr, *k_bias = nullptr, *v_bias = nullptr;
+    ggml_tensor *q_norm = nullptr, *k_norm = nullptr;
     ggml_tensor *attn_out = nullptr;
     ggml_tensor *attn_out_bias = nullptr;
     ggml_tensor *ffn_norm = nullptr;
@@ -697,6 +1182,11 @@ class TreeLM {
     ggml_tensor *up_bias = nullptr;
     ggml_tensor *down = nullptr;
     ggml_tensor *down_bias = nullptr;
+    // qwen35 recurrent (Gated DeltaNet) weights
+    ggml_tensor *qkv_gate = nullptr, *attn_gate = nullptr;
+    ggml_tensor *ssm_conv1d = nullptr, *ssm_dt = nullptr, *ssm_a = nullptr;
+    ggml_tensor *ssm_ba = nullptr, *ssm_beta = nullptr, *ssm_alpha = nullptr;
+    ggml_tensor *ssm_norm = nullptr, *ssm_out = nullptr;
   };
   struct Node {
     int parent, pos, tok;
@@ -705,7 +1195,6 @@ class TreeLM {
     std::vector<float> e;        // heads: layer-norm'd residual stream after e_layer_ blocks
     std::vector<float> proj[2];  // its three projections per head (0 entity, 1 segmentation), lazy
   };
-  // Tensors fc1.w [hidden, 3D+2], fc1.bias, fc2.w [nout, hidden], fc2.bias, all F32.
   bool bind(Head &hd, const char *pre) {
     char nm[32];
     auto get = [&](const char *s) { snprintf(nm, sizeof nm, "%s.%s", pre, s); return W(nm); };
@@ -715,7 +1204,12 @@ class TreeLM {
            hd.fb2->type == GGML_TYPE_F32 && hd.fc1->ne[0] == 3 * D_ + 2 && hd.fc1->ne[1] == hd.h &&
            hd.fc2->ne[0] == hd.h && hd.fc2->ne[1] == hd.nout && hd.fb1->ne[0] == hd.h && hd.fb2->ne[0] == hd.nout;
   }
-  int L_ = 0, D_ = 0, NH_ = 0, NKV_ = 0, V_ = 0, npos_ = 0, cap_ = 0, done_ = 0;
+
+  int L_ = 0, D_ = 0, NH_ = 0, NKV_ = 0, HD_ = 0, q_dim_ = 0, kv_dim_ = 0, rope_dim_ = 0, rope_type_ = GGML_ROPE_TYPE_NEOX;
+  int V_ = 0, npos_ = 0, cap_ = 0, hybrid_cap_ = 0, done_ = 0;
+  int ssm_d_conv_ = 0, ssm_d_inner_ = 0, ssm_d_state_ = 0, ssm_n_group_ = 0, ssm_dt_rank_ = 0, ssm_conv_dim_ = 0;
+  bool is_hybrid_ = false;
+  std::vector<bool> is_recr_;
   std::string arch_, quant_ = "unknown";
   float rms_eps_ = 1e-5f, rope_freq_base_ = 10000.f;
   int repacked_ = 0, plain_ = 0;
@@ -725,13 +1219,19 @@ class TreeLM {
   ggml_backend_buffer_t wbuf_ = nullptr, rbuf_ = nullptr, kbuf_ = nullptr;
   ggml_gallocr_t galloc_ = nullptr;
   ggml_tensor *wte_ = nullptr, *wpe_ = nullptr, *out_ = nullptr, *score_out_ = nullptr;
-  ggml_tensor *output_norm_ = nullptr, *output_bias_ = nullptr;
+  ggml_tensor *output_norm_ = nullptr, *output_bias_ = nullptr, *output_head_bias_ = nullptr;
   std::vector<LayerWeights> layers_;
   std::vector<int32_t> tv_, pv_;
   std::vector<ggml_fp16_t> mh_;
   Head ent_, seg_;
-  int e_layer_ = 0;  // layer whose residual stream nodes keep for the heads; 0 = none
+  int e_layer_ = 0;
   std::vector<ggml_tensor *> kc_, vc_;
+  std::vector<ggml_tensor *> conv_work_, conv_next_, ssm_work_, ssm_next_;
+  std::vector<std::vector<float>> conv_snap_[2], ssm_snap_[2];
+  std::vector<int> hybrid_ctx_toks_;
+  std::vector<float> hybrid_ctx_h_;
+  float hybrid_ctx_lse_ = 0.f;
+  bool hybrid_ctx_ready_ = false;
   std::vector<Node> nodes_;
   std::vector<std::string> tokens_;
   std::vector<char> meta_;

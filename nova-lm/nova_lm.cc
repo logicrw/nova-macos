@@ -242,10 +242,18 @@ static vector<size_t> syllable_lens(const string &key) {
 // Model shared by all sessions --------------------------------------------
 
 struct Model {
-  explicit Model(const string &path) : tok(path), mixed_bpe(tok.has_bpe()) {}
+  explicit Model(const string &path) : tok(path), mixed_bpe(tok.kind() == TokenizerKind::MixedAsciiBpe) {}
   MixedTokenizer tok;
-  bool mixed_bpe;
+  bool mixed_bpe;  // Supernova-style character + ASCII-identifier BPE (mode A, token spans follow characters)
+  // Mode B ("sentence rerank"): a general byte-level BPE / SentencePiece tokenizer (Qwen, MiniCPM, Llama 3.2 ...) or
+  // the hybrid qwen35 architecture. Characters do not map to tokens one to one, so there is no code beam and no
+  // single-character vocabulary; the decoder's sentences are scored whole, by their own tokens.
+  bool general = false;
   TreeLM lm;
+  // Hybrid models keep no tree: flushing there would have nothing to run.
+  void flush() {
+    if (!lm.is_hybrid()) lm.flush();
+  }
   std::unordered_map<char32_t, int> vocab;  // single-character tokens
   int cls = 101, unk = 100;
   std::unordered_map<string, vector<std::pair<int, char32_t>>> allowed;  // code -> (token, char)
@@ -375,6 +383,14 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
     if (share < rare_share) m->rare[f[0]] += decode(f[1]);
   }
   if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true)) return nullptr;
+  m->general = m->lm.is_hybrid() || m->tok.is_general_bpe();
+  if (m->general) {
+    // Mode B needs no charmap or single-character vocabulary: any GGUF whose tokenizer and architecture we know.
+    m->cls = m->tok.root_token_id();
+    m->unk = m->tok.unknown_token_id();
+    if (m->cls < 0 || m->cls >= (int)m->lm.tokens().size()) return nullptr;
+    return m;
+  }
   const auto &toks = m->lm.tokens();
   for (int i = 0; i < (int)toks.size(); i++) {
     u32string t = decode(toks[i]);
@@ -382,7 +398,7 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
     else if (toks[i] == "[UNK]") m->unk = i;
     else if (t.size() == 1) m->vocab.emplace(t[0], i);
   }
-  m->cls = context_helpers::root_token(m->tok, m->lm.arch() == "llama");
+  m->cls = context_helpers::root_token(m->tok, m->lm.arch() != "gpt2");
   if (m->unk < 0 || m->unk >= (int)toks.size()) return nullptr;
   std::ifstream in(charmap_path);
   while (std::getline(in, line)) {
@@ -420,6 +436,7 @@ static std::shared_ptr<Model> model(const string &model_path, const string &char
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     log_line(string(m ? "load ok " : "load FAILED ") + model_path + " " + std::to_string((int)ms) + "ms" +
              (m ? " arch=" + m->lm.arch() + " quant=" + m->lm.main_quant_type_name() +
+                  string(" mode=") + (m->general ? "rerank" : "beam") +
                   " mixed=" + std::to_string(m->mixed_bpe) + " root=" + std::to_string(m->cls) +
                   " ent=" + std::to_string(m->lm.has_ent()) + " seg=" + std::to_string(m->lm.has_seg()) : ""));
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -602,19 +619,20 @@ class NovaLmFilter : public rime::Filter {
         std::lock_guard<std::mutex> lock(g_mutex);
         prepare(*m);
         auto add_all = [&] {
+          if (m->general) return prepare_general_sentences(*m, sentences);
           for (const auto &s : sentences)
             for (size_t k = 0; k < s.size(); k++)
               if (node(*m, s.substr(0, k)) < 0) return false;
           return true;
         };
         bool ok = add_all();
-        if (!ok) {
+        if (!ok && !m->lm.is_hybrid()) {
           m->lm.truncate((int)context_.size());
           reset_tree();
           ok = add_all();
         }
         if (ok) {
-          m->lm.flush();
+          m->flush();
           struct Ranked { size_t idx; double sc; };
           vector<Ranked> ranked;
           ranked.reserve(taken.size());
@@ -819,7 +837,7 @@ class NovaLmFilter : public rime::Filter {
     vector<int> want{m.cls};
     size_t chars = (size_t)std::max(0, context_chars_);
     size_t budget = (size_t)std::max(0, std::min(m.lm.max_pos(), 2048) - 129);
-    if (m.mixed_bpe) {
+    if (m.general || m.mixed_bpe) {
       auto ids = context_helpers::context_tokens(m.tok, history_, chars, budget, history_clipped_word_);
       want.insert(want.end(), ids.begin(), ids.end());
     } else {
@@ -827,13 +845,21 @@ class NovaLmFilter : public rime::Filter {
       for (char32_t c : text) want.push_back(token(m, c));
     }
     if (m.owner == this && want == context_) return;
+    if (m.lm.is_hybrid()) {
+      if (!m.lm.set_hybrid_context(want)) throw std::runtime_error("hybrid context exceeds model capacity");
+      m.owner = this;
+      context_ = want;
+      tail_ = (int)want.size() - 1;
+      reset_tree();
+      return;
+    }
     m.lm.truncate(0);
     int parent = -1;
     for (int t : want) {
       parent = m.lm.add(parent, t);
       if (parent < 0) throw std::runtime_error("context exceeds model capacity");
     }
-    m.lm.flush();
+    m.flush();
     m.owner = this;
     context_ = want;
     tail_ = parent;
@@ -843,8 +869,44 @@ class NovaLmFilter : public rime::Filter {
   void reset_tree() {
     prefixes_.clear();
     token_prefixes_.clear();
+    hybrid_cache_.clear();
+    general_tokens_.clear();
     beams_.assign(1, {{U"", 0.f}});
     beam_keys_.clear();
+  }
+
+  const vector<int> &general_tokens(Model &m, const u32string &s) {
+    auto it = general_tokens_.find(s);
+    if (it != general_tokens_.end()) return it->second;
+    return general_tokens_.emplace(s, m.tok.encode(encode(s))).first->second;
+  }
+
+  // Mode B sentence preparation: batch-score uncached sentences for hybrid models (sharing LCP),
+  // or add every proper token prefix (ids[0..n-2]) to the shared prefix tree for dense general BPE models.
+  bool prepare_general_sentences(Model &m, const vector<u32string> &sentences) {
+    if (m.lm.is_hybrid()) {
+      vector<u32string> missing;
+      vector<vector<int>> batch;
+      for (const auto &s : sentences) {
+        if (hybrid_cache_.count(s)) continue;
+        missing.push_back(s);
+        batch.push_back(general_tokens(m, s));
+      }
+      if (missing.empty()) return true;
+      vector<float> scores;
+      if (!m.lm.score_hybrid_candidates(batch, &scores) || scores.size() != missing.size()) return false;
+      for (size_t i = 0; i < missing.size(); ++i) hybrid_cache_.emplace(missing[i], scores[i]);
+      return true;
+    }
+    for (const auto &s : sentences) {
+      const auto &ids = general_tokens(m, s);
+      if (ids.size() <= 1) continue;
+      vector<context_helpers::Piece> pieces;
+      pieces.reserve(ids.size() - 1);
+      for (size_t k = 0; k + 1 < ids.size(); ++k) pieces.push_back({ids[k], 0, 0});
+      if (token_prefixes_.add(m.lm, tail_, pieces) < 0) return false;
+    }
+    return true;
   }
 
   // Node of a candidate prefix; adds missing ancestors. -1 when the tree is full.
@@ -883,6 +945,30 @@ class NovaLmFilter : public rime::Filter {
   // of the score, which GPT-2 alone does not see. Characters with one reading get 0.
   float score(Model &m, const u32string &s, const u32string *words = nullptr, const vector<string> *keys = nullptr) {
     float total = 0;
+    if (m.general) {
+      if (m.lm.is_hybrid()) {
+        auto it = hybrid_cache_.find(s);
+        if (it == hybrid_cache_.end()) return -INFINITY;
+        total = it->second;
+      } else {
+        const auto &ids = general_tokens(m, s);
+        int parent = tail_;
+        for (size_t k = 0; k < ids.size(); ++k) {
+          if (parent < 0) return -INFINITY;
+          total += m.lm.logp(parent, ids[k]);
+          if (k + 1 < ids.size()) parent = token_prefixes_.child(parent, ids[k]);
+        }
+      }
+      for (size_t k = 0; k < s.size(); ++k) {
+        bool in_word = words && k < words->size() && (*words)[k] == s[k];
+        bool typed = keys && k < keys->size() && !in_word && (*keys)[k].size() == 2;
+        if (typed) {
+          total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
+          if (m.is_rare((*keys)[k], s[k])) total -= 8.f;
+        }
+      }
+      return total;
+    }
     if (m.mixed_bpe) {
       int parent = tail_;
       for (const auto &p : context_helpers::candidate_tokens(m.tok, s)) {
@@ -935,6 +1021,7 @@ class NovaLmFilter : public rime::Filter {
       fixes.push_back({p[0] + "\x1f\x1f" + p[2] + "\x1f" + p[3] + "\x1f" + p[4], kTypoCost(p[5][0])});
     }
     auto add = [&] {
+      if (m.general) return prepare_general_sentences(m, sentences);
       for (const auto &s : sentences) {
         if (m.mixed_bpe) {
           if (node(m, s) < 0) return false;
@@ -944,11 +1031,12 @@ class NovaLmFilter : public rime::Filter {
       return true;
     };
     if (!add()) {  // tree full: keep the context, start the prefixes over
+      if (m.lm.is_hybrid()) return;
       m.lm.truncate((int)context_.size());
       reset_tree();
       if (!add()) return;
     }
-    m.lm.flush();
+    m.flush();
     const char *dump_path = getenv("NOVA_FIX_DUMP");
     FILE *dump = dump_path ? fopen(dump_path, "a") : nullptr;
     for (size_t i = 0; i < fixes.size(); i++) {
@@ -973,6 +1061,7 @@ class NovaLmFilter : public rime::Filter {
 
   // Adds every proper prefix of the sentences and the current beam; false when the tree is full.
   bool add_all(Model &m, const vector<u32string> &sentences, size_t step) {
+    if (m.general) return prepare_general_sentences(m, sentences);
     for (const auto &s : sentences) {
       if (m.mixed_bpe) {
         if (node(m, s) < 0) return false;
@@ -987,6 +1076,11 @@ class NovaLmFilter : public rime::Filter {
   // Code-constrained beam from the longest still-valid step to the end. Steps whose code (or
   // chosen character) has not changed since the last key are reused.
   bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed) {
+    if (m.general) {
+      beams_.assign(1, {{U"", 0.f}});
+      beam_keys_.clear();
+      return true;
+    }
     // The code beam expands one Han character per syllable. A fixed non-Han
     // run may re-tokenize previous characters; decoder sentences handle that case.
     if (m.mixed_bpe && std::any_of(fixed.begin(), fixed.end(), [](const auto &x) {
@@ -1212,7 +1306,7 @@ class NovaLmFilter : public rime::Filter {
   void resegment(Model &m, vector<Block> &blocks, const u32string &top, const std::function<double(Block &)> &assess) {
     if (blocks.size() < 2) return;
     vector<bool> head_cut;  // per character of top: a block starts here, by the segmentation head; empty = lexicon
-    if (m.lm.has_seg() && (!m.mixed_bpe || context_helpers::character_aligned(m.tok, top))) {
+    if (!m.general && m.lm.has_seg() && (!m.mixed_bpe || context_helpers::character_aligned(m.tok, top))) {
       bool any_swapped = false;
       for (const auto &b : blocks) any_swapped = any_swapped || b.swapped;
       if (!any_swapped) return;
@@ -1409,7 +1503,8 @@ class NovaLmFilter : public rime::Filter {
     }
     if (blocks.empty()) return false;
     prepare(m);
-    if (top.size() + context_.size() + 2 > (size_t)m.lm.max_pos()) return false;
+    const size_t est_tokens = m.general ? top.size() * 3 : top.size();
+    if (est_tokens + context_.size() + 2 > (size_t)m.lm.max_pos()) return false;
     const u32string given = top;  // the tree's text, before anything here changes it
     // Short inputs (1-2 syllables) with no left context are better served by the dictionary + userdb:
     // still score them for orange hints, but do not override the first choice. With context (text committed
@@ -1455,15 +1550,15 @@ class NovaLmFilter : public rime::Filter {
         step++;
       bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) && run_beam(m, keys, fixed);
       if (ok) break;
-      if (attempt) return false;
+      if (attempt || m.lm.is_hybrid()) return false;
       m.lm.truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
       reset_tree();
     }
     // The entity head reads the first sentence whole, so its last node goes into this flush too. Without room in the
     // tree the head is skipped on this key (see below); the orange marks and repicks go on.
-    if (entity_ && m.lm.has_ent() && !sentences.empty() &&
+    if (!m.general && entity_ && m.lm.has_ent() && !sentences.empty() &&
         (!m.mixed_bpe || context_helpers::character_aligned(m.tok, sentences.front()))) node(m, sentences.front());
-    m.lm.flush();
+    m.flush();
 
     // Sentence scores: decoder sentences and full-length beam sentences, without duplicates.
     std::unordered_map<u32string, float> scored;
@@ -1562,7 +1657,7 @@ class NovaLmFilter : public rime::Filter {
     // Person and place names, see the header: the entity head tags the final first sentence, and a name that
     // two or more blocks share is made one block.
     int ent_merged = 0, ent_split = 0;
-    const bool entity_on = entity_ && m.lm.has_ent() &&
+    const bool entity_on = !m.general && entity_ && m.lm.has_ent() &&
                            (!m.mixed_bpe || context_helpers::character_aligned(m.tok, top));
     double ent_flush_ms = 0;
     auto ent_t0 = std::chrono::steady_clock::now();
@@ -1745,6 +1840,8 @@ class NovaLmFilter : public rime::Filter {
   int tail_ = -1, beam_from_ = 0;
   std::unordered_map<u32string, int> prefixes_;
   context_helpers::TokenPrefixes token_prefixes_;
+  std::unordered_map<u32string, float> hybrid_cache_;
+  std::unordered_map<u32string, vector<int>> general_tokens_;
   bool history_clipped_word_ = false;
   vector<vector<Beam>> beams_;
   vector<string> beam_keys_;

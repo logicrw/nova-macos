@@ -18,3 +18,5 @@ fi
   -L"$GGML_PREFIX/lib" -Wl,-rpath,"$GGML_PREFIX/lib" "${flags[@]}" -lggml -lggml-base \
   -o "$validation_dir/test_context"
 "$validation_dir/test_context" "$validation_dir/tiny-llama.gguf" "$validation_dir/tokenizer-goldens.tsv" "$backend"
+bash "$(dirname "$0")/run_tokenizer.sh"
+bash "$(dirname "$0")/run_arch.sh" "${1:-}"
