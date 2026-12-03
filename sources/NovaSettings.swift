@@ -188,6 +188,10 @@ enum NovaOptions {
     let phraseDirs = store.usable("phrase").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let keymapDirs = store.usable("keymap").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let algebraDirs = store.usable("algebra").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
+    let activeModel = store.usable("model").first { store.isEnabled($0) }
+    let lmModel = activeModel.map { $0.url.appendingPathComponent("model.gguf").path } ?? ""
+    let lmTau = activeModel?.modelTau ?? ""
+    let lmRepickTau = activeModel?.modelRepickTau ?? ""
     return [("nova_layout", current), ("nova_layout_type", layoutType),
             ("nova_layout_dir", current == "zrm" || current == quanpin.id ? "" : dir),
             ("nova_dicts", dictDirs),
@@ -195,17 +199,20 @@ enum NovaOptions {
             ("nova_phrases_dirs", phraseDirs),
             ("nova_keymap_dirs", keymapDirs),
             ("nova_algebra_dirs", algebraDirs),
+            ("nova_lm_model", lmModel),
+            ("nova_lm_tau", lmTau),
+            ("nova_lm_repick_tau", lmRepickTau),
             ("nova_overview_mode", overviewMode),
             ("nova_plugins_gen", String(NovaPluginStore.generation))]
   }
 }
 
-// 设置窗口：系统设置样式，顶上工具栏七个页签（NSTabViewController 的 toolbar 样式），全部显示，不收进「»」。
+// 设置窗口：系统设置样式，顶上工具栏六个页签（NSTabViewController 的 toolbar 样式），全部显示，不收进「»」。
 // 每一页只建一次（窗口第一次打开时全部建好），切页只是换显示的视图，不读文件、不重排别的页。
 // 窗口高度跟着当前页的内容走（NovaSettingsPane.refit 设 preferredContentSize，系统带动画改窗口，顶边不动），
 // 最高到屏幕可用高度，超出的在页内滚动。
 final class NovaSettingsWindow: NSObject, NSWindowDelegate {
-  enum Tab: Int, CaseIterable { case layout, options, appearance, plugins, help, advanced, about }
+  enum Tab: Int, CaseIterable { case layout, options, appearance, help, advanced, about }
 
   static let shared = NovaSettingsWindow()
   private(set) var window: NSWindow?
@@ -214,8 +221,7 @@ final class NovaSettingsWindow: NSObject, NSWindowDelegate {
 
   private static let items: [(tab: Tab, title: String, symbol: String)] = [
     (.layout, "输入方式", "keyboard"), (.options, "选项", "switch.2"), (.appearance, "外观", "paintpalette"),
-    (.plugins, "插件", "puzzlepiece.extension"), (.help, "使用说明", "questionmark.circle"),
-    (.advanced, "高级", "gearshape.2"), (.about, "关于", "info.circle")]
+    (.help, "使用说明", "questionmark.circle"), (.advanced, "高级", "gearshape.2"), (.about, "关于", "info.circle")]
 
   func show(tab: Tab = .layout) {
     let window = prepare(tab: tab)
@@ -261,8 +267,7 @@ final class NovaSettingsWindow: NSObject, NSWindowDelegate {
     let layoutPane = NovaLayoutPane(title: "输入方式")
     let panes: [Tab: NovaSettingsPane] = [
       .layout: layoutPane, .options: NovaOptionsPane(title: "选项"), .appearance: NovaAppearancePane(title: "外观"),
-      .plugins: NovaPluginsPane(title: "插件"), .help: NovaHelpPane(title: "使用说明"),
-      .advanced: NovaAdvancedPane(title: "高级"), .about: NovaAboutPane(title: "关于")]
+      .help: NovaHelpPane(title: "使用说明"), .advanced: NovaAdvancedPane(title: "高级"), .about: NovaAboutPane(title: "关于")]
     for item in Self.items { tabs.add(panes[item.tab]!, label: item.title, symbol: item.symbol) }
     let window = NSWindow(contentViewController: tabs)
     window.styleMask = [.titled, .closable, .miniaturizable]
@@ -314,8 +319,8 @@ private final class NovaLayoutPane: NovaSettingsPane {
     stack.addFullWidth(aux)
     stack.addFullWidth(NovaUI.separator())
     stack.addArrangedSubview(NovaUI.hstack([
-      NovaUI.button("管理插件…") { _ in NovaSettingsWindow.shared.select(.plugins) },
-      NovaUI.label("更多方案在「插件」页打开", color: .secondaryLabelColor)
+      NovaUI.button("管理插件…") { _ in NovaPluginsWindow.shared.show() },
+      NovaUI.label("更多方案在「插件」窗口打开", color: .secondaryLabelColor)
     ]))
     aux.onResize = { [weak self] in self?.refit() }
     reloadLayouts()
@@ -412,10 +417,10 @@ private final class NovaOptionsPane: NovaSettingsPane {
     stack.addFullWidth(NovaUI.separator())
     stack.addArrangedSubview(NovaUI.headline("键位与模糊音"))
     stack.addArrangedSubview(NovaUI.wrapping(
-      "方言模糊音与候选光标键位（如 Vim 键位）可在「插件」页按需启用。",
+      "方言模糊音与候选光标键位（如 Vim 键位）可在「插件」窗口按需启用。",
       width: NovaUI.contentWidth, color: .secondaryLabelColor))
     stack.addArrangedSubview(NovaUI.button("在插件页配置（方言模糊音 / Vim 键位）…") { _ in
-      NovaSettingsWindow.shared.select(.plugins)
+      NovaPluginsWindow.shared.show()
     })
     refresh()
     observer = NotificationCenter.default.addObserver(forName: NovaOptions.changed, object: nil, queue: .main) { [weak self] _ in

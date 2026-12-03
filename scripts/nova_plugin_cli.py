@@ -29,6 +29,9 @@ FORBIDDEN_NON_HOOK_EXTS = {
     ".app", ".jar", ".scpt", ".bin",
 }
 FORBIDDEN_HOOK_EXTS = FORBIDDEN_NON_HOOK_EXTS - {".lua"}
+MODEL_ONLY_EXTS = {".gguf", ".json"}
+README_MAX_BYTES = 256 * 1024
+NOVA_VERSION = "1.0.6"
 
 BANNED_LUA_APIS = [
     ("os.", re.compile(r"\bos\s*\.")),
@@ -84,6 +87,11 @@ PLUGIN_TYPES = {
         "description": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin.",
         "required_files": ["rules.tsv"],
         "optional_manifest_fields": [],
+    },
+    "model": {
+        "description": "Third-party GGUF language model (model.gguf and optional tokenizer JSON).",
+        "required_files": ["model.gguf"],
+        "optional_manifest_fields": ["arch", "tokenizer", "context", "tau", "repick_tau", "eval"],
     },
 }
 
@@ -299,6 +307,42 @@ def check_algebra_rules(data: bytes) -> list:
     return errors
 
 
+def is_unit_open_float(s: str) -> bool:
+    if not isinstance(s, str) or not re.fullmatch(r"\d+\.\d+", s):
+        return False
+    whole, frac = s.split(".", 1)
+    return all(c == "0" for c in whole) and any(c in "123456789" for c in frac)
+
+
+def check_model_plugin(m: dict, data: bytes) -> list:
+    errors = []
+    if len(data) == 0:
+        errors.append("model.gguf: file is empty")
+    elif len(data) < 4 or data[:4] != b"GGUF":
+        errors.append("model.gguf: invalid GGUF magic header (must start with ASCII 'GGUF')")
+    if "arch" in m:
+        arch = m["arch"] if isinstance(m["arch"], str) else ""
+        if arch not in ("gpt2", "llama"):
+            errors.append(f"arch: must be 'gpt2' or 'llama', got '{arch}'")
+    if "tokenizer" in m:
+        tok = m["tokenizer"] if isinstance(m["tokenizer"], str) else ""
+        listed = m.get("files")
+        if not tok or not FILE_RE.match(tok):
+            errors.append(f"tokenizer: must be a relative filename inside the plugin, got '{tok}'")
+        elif not isinstance(listed, dict) or tok not in listed:
+            errors.append(f"tokenizer: '{tok}' is not listed in manifest 'files'")
+    if "context" in m:
+        ctx = m["context"] if isinstance(m["context"], str) else ""
+        if not re.fullmatch(r"\d+", ctx) or not any(c in "123456789" for c in ctx):
+            errors.append(f"context: must be a positive integer, got '{ctx}'")
+    for key in ("tau", "repick_tau"):
+        if key in m:
+            val = m[key] if isinstance(m[key], str) else ""
+            if not is_unit_open_float(val):
+                errors.append(f"{key}: must be a float strictly between 0 and 1, got '{val}'")
+    return errors
+
+
 def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
     errors = []
     warnings = []
@@ -336,19 +380,31 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
     if ptype not in PLUGIN_TYPES:
         errors.append(f"type '{ptype}' is not one of: {', '.join(PLUGIN_TYPES)}")
 
-    forbidden_exts = FORBIDDEN_HOOK_EXTS if ptype == "hook" else FORBIDDEN_NON_HOOK_EXTS
     for name, data in files.items():
         if not FILE_RE.match(name):
             errors.append(f"invalid filename '{name}'")
         ext = Path(name).suffix.lower()
-        if ext in forbidden_exts:
+        if ext in FORBIDDEN_NON_HOOK_EXTS and not (ptype == "hook" and name == "hook.lua"):
             errors.append(f"{name}: forbidden file extension '{ext}' for type '{ptype}'")
+        elif ext in MODEL_ONLY_EXTS and ptype != "model":
+            errors.append(f"{name}: extension '{ext}' is only allowed for type 'model'")
+        if name == "README.md":
+            if len(data) > README_MAX_BYTES:
+                errors.append(f"README.md: exceeds max size of 256 KB ({len(data)} bytes)")
+            else:
+                try:
+                    data.decode("utf-8")
+                except UnicodeDecodeError:
+                    errors.append("README.md: must be valid UTF-8")
 
     if "hook.lua" in files:
         errors.extend(check_hook_lua(files["hook.lua"]))
 
     if ptype == "algebra" and "rules.tsv" in files:
         errors.extend(check_algebra_rules(files["rules.tsv"]))
+
+    if ptype == "model" and "model.gguf" in files:
+        errors.extend(check_model_plugin(m, files["model.gguf"]))
 
     if ptype in PLUGIN_TYPES:
         for req in PLUGIN_TYPES[ptype]["required_files"]:
@@ -375,9 +431,12 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
 def cmd_schema(_args) -> int:
     spec = {
         "schema_version": 1,
+        "nova_version": NOVA_VERSION,
         "manifest_format": "YAML subset (top-level scalars, flow lists/maps, 2-space indented maps/lists)",
         "required_fields": list(REQUIRED_MANIFEST_KEYS),
-        "optional_fields": ["homepage", "source", "min_nova"],
+        "optional_fields": ["description", "homepage", "source", "min_nova"],
+        "optional_files": ["README.md"],
+        "readme_max_bytes": README_MAX_BYTES,
         "id_pattern": ID_RE.pattern,
         "reserved_ids": sorted(RESERVED_IDS),
         "banned_hook_apis": [name for name, _ in BANNED_LUA_APIS],

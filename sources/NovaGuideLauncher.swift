@@ -179,9 +179,14 @@ enum NovaGuideLauncher {
       NovaOptions.layout = id
     }
     distributed.addObserver(forName: showSettings, object: nil, queue: .main) { note in
+      let tabName = note.userInfo?["tab"] as? String ?? ""
+      if tabName == "plugins" {
+        NovaPluginsWindow.shared.show()
+        return
+      }
       let tabs: [String: NovaSettingsWindow.Tab] = ["layout": .layout, "options": .options, "appearance": .appearance,
-                                                   "plugins": .plugins, "help": .help, "advanced": .advanced]
-      NovaSettingsWindow.shared.show(tab: tabs[note.userInfo?["tab"] as? String ?? ""] ?? .layout)
+                                                   "help": .help, "advanced": .advanced, "about": .about]
+      NovaSettingsWindow.shared.show(tab: tabs[tabName] ?? .layout)
     }
     // 引导开着时设置变了：重写 context，引导按新的打法、快捷键重新换算例子。
     let local = NotificationCenter.default

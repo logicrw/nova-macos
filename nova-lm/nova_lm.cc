@@ -108,8 +108,10 @@
 #endif
 #include <sys/stat.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -389,15 +391,14 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
 }
 
 // Load in the background the first time; the filter passes everything through until it is ready.
-// After `nova_lm/entity` is switched and redeployed, the model is loaded again in the background, with or without the
-// entity head; the old one serves until then.
+// When the model path or `nova_lm/entity` changes, reload in the background; the old model serves until then.
 static std::shared_ptr<Model> model(const string &model_path, const string &charmap_path, const string &rare_path,
                                     const string &lexicon_path, int threads) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const bool want_ent = g_want_ent.load();
   if (g_loading || model_path.empty() || charmap_path.empty()) return g_model;
   // one attempt per path and wish, so a broken file is not reloaded on every key
-  if (g_loaded_from == model_path ? g_loaded_ent == want_ent : g_model != nullptr) return g_model;
+  if (g_loaded_from == model_path && g_loaded_ent == want_ent) return g_model;
   g_loading = true;
   g_loaded_from = model_path;
   g_loaded_ent = want_ent;
@@ -411,6 +412,19 @@ static std::shared_ptr<Model> model(const string &model_path, const string &char
     g_loading = false;
   }).detach();
   return g_model;
+}
+
+static bool parse_unit_open(const string &s, double *out) {
+  if (s.empty()) return false;
+  char *end = nullptr;
+  errno = 0;
+  double v = std::strtod(s.c_str(), &end);
+  if (errno != 0 || end == s.c_str()) return false;
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+  if (*end != '\0') return false;
+  if (!std::isfinite(v) || !(v > 0.0 && v < 1.0)) return false;
+  *out = v;
+  return true;
 }
 
 // Filter ---------------------------------------------------------------------
@@ -461,6 +475,10 @@ class NovaLmFilter : public rime::Filter {
     charmap_file_ = resolve(charmap_file_);
     rare_file_ = resolve(rare_file_);
     lexicon_file_ = resolve(lexicon_file_);
+    base_model_file_ = model_file_;
+    active_model_file_ = model_file_;
+    base_tau_ = tau_;
+    base_repick_tau_ = repick_tau_;
     g_want_ent = entity_;
     model(model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
     if (ready()) announce(engine_->context());
@@ -496,6 +514,12 @@ class NovaLmFilter : public rime::Filter {
       // The context pass runs here, on the commit key, so the next sentence's first key stays fast.
       if (auto m = ready()) {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (m.get() != last_model_ptr_) {
+          reset_tree();
+          context_.clear();
+          tail_ = -1;
+          last_model_ptr_ = m.get();
+        }
         prepare(*m);
       }
     });
@@ -507,12 +531,19 @@ class NovaLmFilter : public rime::Filter {
     if (!enabled_) return translation;
     rime::Context *ctx = engine_->context();
     if (!ctx) return translation;
+    sync_model_props(ctx);
     auto t0 = std::chrono::steady_clock::now();
     bool history_changed = expire_history(ctx, t0, true);
     auto m = ready();
     if (!m) {
       if (log_on()) log_line("key\t" + ctx->input() + "\tmodel not ready");
       return translation;
+    }
+    if (m.get() != last_model_ptr_) {
+      reset_tree();
+      context_.clear();
+      tail_ = -1;
+      last_model_ptr_ = m.get();
     }
     announce(ctx);
     if (debug_) {  // tests set the left context directly
@@ -701,6 +732,22 @@ class NovaLmFilter : public rime::Filter {
   std::shared_ptr<Model> ready() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_model;
+  }
+
+  // Hot-swap model weights and tau thresholds from runtime session properties (type: model plugins).
+  void sync_model_props(rime::Context *ctx) {
+    if (!ctx) return;
+    string prop_model = ctx->get_property("nova_lm_model");
+    string desired = prop_model.empty() ? base_model_file_ : prop_model;
+    if (desired != active_model_file_) {
+      active_model_file_ = desired;
+      model(active_model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
+    } else if (!g_loading.load()) {
+      model(active_model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
+    }
+    double v = 0.0;
+    tau_ = parse_unit_open(ctx->get_property("nova_lm_tau"), &v) ? v : base_tau_;
+    repick_tau_ = parse_unit_open(ctx->get_property("nova_lm_repick_tau"), &v) ? v : base_repick_tau_;
   }
 
   // nova_sentences leaves the orange marks and the order of typo fixes to this filter only once
@@ -1589,11 +1636,13 @@ class NovaLmFilter : public rime::Filter {
   bool enabled_ = false, debug_ = false;
   string model_file_ = "nova_lm/gpt2.gguf", charmap_file_ = "nova_lm/charmap.tsv", rare_file_ = "nova_rare.txt";
   string lexicon_file_ = "nova_lexicon.txt";  // same file nova_sentences.lua reads
-  double tau_ = 0.075;
+  string base_model_file_, active_model_file_;
+  double tau_ = 0.075, base_tau_ = 0.075;
   int sentences_ = 5, beam_ = 5, threads_ = 4, context_chars_ = 30, context_timeout_ = 300;
   bool drop_orange_ = true;  // nova_lm/drop_orange_context
   bool repick_ = false, repick_frozen_ = false;
-  double repick_tau_ = 0.2;
+  double repick_tau_ = 0.2, base_repick_tau_ = 0.2;
+  const Model *last_model_ptr_ = nullptr;
   int repick_min_syllables_ = 3;
   bool entity_ = false;  // nova_lm/entity: merge person and place names, needs a model with the entity head
   double entity_thr_ = 0.8;  // nova_lm/entity_threshold: least probability of any character's tag inside a name

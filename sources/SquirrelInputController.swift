@@ -387,6 +387,9 @@ final class SquirrelInputController: IMKInputController {
     let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: "")
     settings.target = self
     menu.addItem(settings)
+    let plugins = NSMenuItem(title: "插件…", action: #selector(openPlugins), keyEquivalent: "")
+    plugins.target = self
+    menu.addItem(plugins)
     let help = NSMenuItem(title: "使用说明", action: #selector(openHelp), keyEquivalent: "")
     help.target = self
     menu.addItem(help)
@@ -418,6 +421,10 @@ final class SquirrelInputController: IMKInputController {
 
   @objc func openSettings() {
     NovaSettingsWindow.shared.show()
+  }
+
+  @objc func openPlugins() {
+    NovaPluginsWindow.shared.show()
   }
 
   @objc func openHelp() {

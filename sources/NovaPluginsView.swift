@@ -2,7 +2,7 @@
 //  NovaPluginsView.swift
 //  Squirrel
 //
-//  插件在 app 里的一面：列出、导入、删除、开关（NovaPluginStore）和设置的「插件」页。
+//  插件在 app 里的一面：列出、导入、删除、开关（NovaPluginStore）和独立的插件管理窗口（NovaPluginsWindow）。
 //  格式、校验、开关的默认值和老用户的迁移见 NovaPlugins.swift、docs/plugins.md。
 //
 
@@ -26,11 +26,14 @@ final class NovaPluginStore: ObservableObject {
 
   @Published private(set) var plugins = [NovaPlugin]()
   @Published private(set) var importing = false
-  /// 上一次导入、删除的结果，显示在「插件」页。
+  /// 上一次导入、删除的结果，显示在插件管理窗口。
   @Published var message: String?
   @Published var messageIsError = false
+  /// 最近一次导入成功的插件 key，便于窗口自动选中。
+  @Published var lastImportedKey: String?
 
   private let queue = DispatchQueue(label: "im.nova.plugins")
+  private var pendingImports = [URL]()
 
   init() { reload() }
 
@@ -43,7 +46,9 @@ final class NovaPluginStore: ObservableObject {
 
   func plugin(_ id: String, type: String) -> NovaPlugin? { usable(type).first { $0.id == id } }
 
-  func isEnabled(_ plugin: NovaPlugin) -> Bool { Self.switches.isEnabled(plugin.id, builtin: plugin.builtin) }
+  func isEnabled(_ plugin: NovaPlugin) -> Bool {
+    Self.switches.isEnabled(plugin.id, builtin: plugin.builtin, type: plugin.type)
+  }
 
   /// 「输入方式」里列出的：能用而且开着的，外加正在用的那个（关不掉，也总要列出来）。
   func choices(_ type: String, current: String) -> [NovaPlugin] {
@@ -60,13 +65,19 @@ final class NovaPluginStore: ObservableObject {
   }
 
   /// 打开或关掉一个插件。正在用的关不掉，返回 false。
+  /// model 插件单选互斥：打开一个 model 插件时先关掉其他已打开的 model 插件。
   @discardableResult
   func setEnabled(_ plugin: NovaPlugin, _ on: Bool) -> Bool {
     if !on && inUse(plugin) { return false }
+    if plugin.type == "model" && on {
+      for other in plugins where other.type == "model" && other.id != plugin.id && isEnabled(other) {
+        Self.switches.set(other.id, false)
+      }
+    }
     Self.switches.set(plugin.id, on)
     objectWillChange.send()
     NotificationCenter.default.post(name: Self.didChange, object: nil)
-    if ["dict", "hook", "keymap", "phrase", "algebra"].contains(plugin.type) {
+    if ["dict", "hook", "keymap", "phrase", "algebra", "model"].contains(plugin.type) {
       NotificationCenter.default.post(name: NovaOptions.changed, object: nil)
     }
     if plugin.type == "theme" {
@@ -84,32 +95,118 @@ final class NovaPluginStore: ObservableObject {
   }
 
   func importPlugin(_ url: URL) {
+    pendingImports.append(url)
+    if !importing {
+      processNextImport()
+    }
+  }
+
+  private func processNextImport() {
+    guard !pendingImports.isEmpty else {
+      importing = false
+      return
+    }
+    let url = pendingImports.removeFirst()
     importing = true
     let builtins = plugins.filter(\.builtin)
+    let version = Self.novaVersion
     queue.async {
       let shared = Bundle.main.sharedSupportURL
       let syllables = shared.flatMap { NovaPlugins.loadSyllables($0.appendingPathComponent("nova_quanpin.txt")) }
-      let result = Result {
-        try NovaPlugins.importPlugin(from: url, user: Self.userDir, builtins: builtins, syllables: syllables,
-                                     base: Self.loadBase, novaVersion: Self.novaVersion)
+      let stageResult = Result {
+        try NovaPlugins.stageImport(from: url, builtins: builtins, syllables: syllables,
+                                    base: Self.loadBase, novaVersion: version)
       }
       DispatchQueue.main.async {
-        self.importing = false
+        switch stageResult {
+        case .success(let staged):
+          if staged.type == "model" {
+            self.confirmModelImport(staged, sourceURL: url, novaVersion: version)
+          } else {
+            self.commitStagedImport(staged, sourceURL: url, novaVersion: version)
+          }
+        case .failure(let error):
+          self.message = "没有导入 \(url.lastPathComponent)：\n" + error.localizedDescription
+          self.messageIsError = true
+          self.processNextImport()
+        }
+      }
+    }
+  }
+
+  private func confirmModelImport(_ staged: NovaPlugins.StagedImport, sourceURL: URL, novaVersion: String) {
+    if NovaPluginsWindow.shared.window?.isVisible != true {
+      NovaPluginsWindow.shared.show()
+    }
+    let sizeText = Self.formatSizeMB(staged.modelSizeBytes)
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "导入第三方模型"
+    alert.informativeText = """
+    这个模型不是 Nova 官方提供的，请确认它来自你信任的来源。
+
+    · 模型文件由 Nova 直接读取并运行。来源不明的文件可能有安全风险。
+    · 模型越大，占用的内存越多，打字也可能变慢。Nova 不会替你限制。
+    · 模型的许可、效果和安全性，由模型作者和你自己负责，与 Nova 无关。
+    · 建议先用 nova-eval 跑分，和默认模型比较后再决定。
+
+    模型：\(staged.name)  作者：\(staged.author)  许可：\(staged.license)  大小：\(sizeText)
+    """
+    let proceed = alert.addButton(withTitle: "我了解风险，导入")
+    proceed.keyEquivalent = ""
+    let cancel = alert.addButton(withTitle: "取消")
+    cancel.keyEquivalent = "\u{1b}"
+
+    let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+      guard let self else { return }
+      if response == .alertFirstButtonReturn {
+        self.commitStagedImport(staged, sourceURL: sourceURL, novaVersion: novaVersion)
+      } else {
+        self.message = "已取消导入「\(staged.name)」。"
+        self.messageIsError = false
+        self.processNextImport()
+      }
+    }
+
+    if let window = NovaPluginsWindow.shared.window {
+      alert.beginSheetModal(for: window, completionHandler: handleResponse)
+    } else {
+      handleResponse(alert.runModal())
+    }
+  }
+
+  private func commitStagedImport(_ staged: NovaPlugins.StagedImport, sourceURL: URL, novaVersion: String) {
+    queue.async {
+      let result = Result {
+        try NovaPlugins.commitImport(staged, to: Self.userDir, novaVersion: novaVersion)
+      }
+      DispatchQueue.main.async {
         switch result {
         case .success(let (plugin, warnings)):
-          // 导入的插件默认开着（重新导入以前关掉的也一样）。
-          Self.switches.set(plugin.id, true)
+          // 模型插件默认关闭，需用户确认后手动开启；其余导入的插件默认开着（重新导入以前关掉的也一样）。
+          if plugin.type != "model" {
+            Self.switches.set(plugin.id, true)
+          }
           self.changed()
-          self.message = "已导入「\(plugin.name)」（\(plugin.typeName)）。" + (warnings.isEmpty ? "" : "\n" + warnings.joined(separator: "\n"))
+          self.lastImportedKey = plugin.key
+          var msg = "已导入「\(plugin.name)」（\(plugin.typeName)）。"
+          if plugin.type == "model" {
+            msg += "模型插件默认关闭，请在列表中手动开启。"
+          }
+          if !warnings.isEmpty {
+            msg += "\n" + warnings.joined(separator: "\n")
+          }
+          self.message = msg
           self.messageIsError = false
           // 正在用的辅助码换了新版：按新表重新生成词库。
           if plugin.type == "aux" && plugin.id == NovaAux.scheme && plugin.id != NovaAux.native {
             NovaAuxBuilder.shared.switchTo(plugin.id)
           }
         case .failure(let error):
-          self.message = "没有导入 \(url.lastPathComponent)：\n" + error.localizedDescription
+          self.message = "没有导入 \(sourceURL.lastPathComponent)：\n" + error.localizedDescription
           self.messageIsError = true
         }
+        self.processNextImport()
       }
     }
   }
@@ -136,6 +233,11 @@ final class NovaPluginStore: ObservableObject {
     }
   }
 
+  static func formatSizeMB(_ bytes: Int64) -> String {
+    let mb = Double(bytes) / (1024.0 * 1024.0)
+    return String(format: "%.1f MB", mb)
+  }
+
   /// 辅助码覆盖率按 app 自带的词条表算（nova_wx.base.xz，解压后约 39 MB）。
   private static func loadBase() -> NovaBaseChars? {
     let url = NovaAux.dataDir.appendingPathComponent("nova_wx.base.xz")
@@ -145,104 +247,559 @@ final class NovaPluginStore: ObservableObject {
   }
 }
 
-// MARK: - 设置的「插件」页
+// MARK: - 独立插件管理窗口
 
-// 列表按双拼方案、辅助码、其他分组，每行一个开关。插件导入、删除、开关，打法、辅助码换了（正在用的那个关不掉），
-// 都马上刷新；选中的行按 plugin.key 保留。底部的状态行可选中，每次直接改 stringValue。
-final class NovaPluginsPane: NovaSettingsPane, NSTableViewDataSource, NSTableViewDelegate {
+final class NovaPluginsWindow: NSObject, NSWindowDelegate {
+  static let shared = NovaPluginsWindow()
+  private(set) var window: NSWindow?
+  private var controller: NovaPluginsViewController?
+
+  func show() {
+    let window = prepare()
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+  }
+
+  /// 建好窗口并刷新数据，不显示。--settings-preview plugins 也用它。
+  @discardableResult
+  func prepare() -> NSWindow {
+    let window = window ?? makeWindow()
+    if !window.isVisible {
+      NovaPluginStore.shared.reload()
+      controller?.willOpen()
+    }
+    return window
+  }
+
+  private func makeWindow() -> NSWindow {
+    let controller = NovaPluginsViewController()
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 860, height: 560),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    window.title = "Nova 插件"
+    window.minSize = NSSize(width: 720, height: 440)
+    window.isReleasedWhenClosed = false
+    window.level = .floating
+    window.delegate = self
+    window.contentViewController = controller
+    if !window.setFrameUsingName("NovaPluginsWindow") {
+      window.setContentSize(NSSize(width: 860, height: 560))
+      window.center()
+    }
+    window.setFrameAutosaveName("NovaPluginsWindow")
+    self.controller = controller
+    self.window = window
+    return window
+  }
+
+  func windowWillClose(_ notification: Notification) {}
+}
+
+// MARK: - 辅助视图
+
+private final class NovaPluginsFlippedView: NSView {
+  override var isFlipped: Bool { true }
+}
+
+private final class NovaPluginRowView: NSTableRowView {
+  override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+  override func drawSelection(in dirtyRect: NSRect) {
+    guard selectionHighlightStyle != .none else { return }
+    let rect = bounds.insetBy(dx: 6, dy: 1)
+    NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+    NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+  }
+}
+
+private final class NovaBadgeView: NSView {
+  private let label = NSTextField(labelWithString: "")
+  private var fillColor: NSColor
+
+  init(_ text: String, textColor: NSColor = .secondaryLabelColor, fill: NSColor = NSColor.quaternaryLabelColor) {
+    self.fillColor = fill
+    super.init(frame: .zero)
+    wantsLayer = true
+    layer?.cornerRadius = 4
+    label.stringValue = text
+    label.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+    label.textColor = textColor
+    label.lineBreakMode = .byClipping
+    label.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(label)
+    NSLayoutConstraint.activate([
+      label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
+      label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+      label.topAnchor.constraint(equalTo: topAnchor, constant: 1.5),
+      label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1.5)
+    ])
+    setContentHuggingPriority(.required, for: .horizontal)
+    setContentCompressionResistancePriority(.required, for: .horizontal)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func draw(_ dirtyRect: NSRect) {
+    fillColor.setFill()
+    NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+  }
+}
+
+/// 自适应宽度的只读 NSTextView，用于渲染 README.md（支持自动链接与复制）。
+private final class NovaAutoSizingTextView: NSTextView {
+  private var lastWidth: CGFloat = 0
+
+  override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
+    super.init(frame: frameRect, textContainer: container)
+    configure()
+  }
+
+  convenience init() {
+    let storage = NSTextStorage()
+    let layoutManager = NSLayoutManager()
+    storage.addLayoutManager(layoutManager)
+    let container = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+    container.widthTracksTextView = true
+    container.heightTracksTextView = false
+    container.lineFragmentPadding = 2
+    layoutManager.addTextContainer(container)
+    self.init(frame: NSRect(x: 0, y: 0, width: 400, height: 100), textContainer: container)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  private func configure() {
+    isEditable = false
+    isSelectable = true
+    drawsBackground = false
+    isVerticallyResizable = true
+    isHorizontallyResizable = false
+    textContainerInset = NSSize(width: 10, height: 10)
+    linkTextAttributes = [
+      .foregroundColor: NSColor.linkColor,
+      .underlineStyle: NSUnderlineStyle.single.rawValue,
+      .cursor: NSCursor.pointingHand
+    ]
+  }
+
+  override var intrinsicContentSize: NSSize {
+    guard let layoutManager, let textContainer else {
+      return NSSize(width: NSView.noIntrinsicMetric, height: 0)
+    }
+    let width = bounds.width > 20 ? bounds.width : 400
+    let containerWidth = max(40, width - textContainerInset.width * 2)
+    if abs(textContainer.containerSize.width - containerWidth) > 0.5 {
+      textContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
+    }
+    layoutManager.ensureLayout(for: textContainer)
+    let used = layoutManager.usedRect(for: textContainer)
+    return NSSize(width: NSView.noIntrinsicMetric, height: ceil(used.height + textContainerInset.height * 2))
+  }
+
+  override func layout() {
+    super.layout()
+    if abs(bounds.width - lastWidth) > 0.5 {
+      lastWidth = bounds.width
+      invalidateIntrinsicContentSize()
+    }
+  }
+}
+
+// MARK: - 插件管理主视图控制器
+
+private final class NovaPluginsViewController: NSViewController,
+  NSSplitViewDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate
+{
   private enum Row {
     case header(String)
     case plugin(NovaPlugin)
   }
 
+  private static let groupOrder: [(title: String, type: String)] = [
+    ("双拼方案", "shuangpin"),
+    ("形码方案", "table"),
+    ("辅助码", "aux"),
+    ("语言模型", "model"),
+    ("词库", "dict"),
+    ("主题", "theme"),
+    ("键位映射", "keymap"),
+    ("短语", "phrase"),
+    ("规则", "algebra"),
+    ("Lua 钩子", "hook")
+  ]
+  private static let knownTypes = Set(groupOrder.map(\.type))
+  private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
   private let store = NovaPluginStore.shared
   private var rows = [Row]()
-  private let table = NSTableView()
+  private var shownSignature = [String]()
   private var selectedKey: String?
-  /// 等确认删除的插件。确认框是挂在设置窗口上的 sheet，一次只有一个；
-  /// NSAlert.runModal 在输入法进程里不会到最前面，点几下就叠几个。
+  private var detailSignature = ""
   private var pendingDelete: NovaPlugin?
-  private var importButton: NSButton?
-  private var deleteButton: NSButton?
+
+  // SplitView
+  private let splitView = NSSplitView()
+  private let leftPane = NSView()
+  private let rightPane = NSView()
+  private var didSetInitialSplit = false
+
+  // Left pane
+  private let searchField = NSSearchField()
+  private let table = NSTableView()
+  private let emptySearchLabel = NovaUI.label("没有匹配的插件", color: .secondaryLabelColor)
+  private let importButton = NSButton(title: "导入插件…", target: nil, action: nil)
+  private let folderButton = NSButton(title: "打开插件文件夹", target: nil, action: nil)
   private let spinner = NSProgressIndicator()
-  private let checking = NovaUI.label("正在校验…", color: .secondaryLabelColor)
-  private let message = NovaUI.wrapping("", width: NovaUI.contentWidth - 4, selectable: true)
-  private let messageScroll: NSScrollView
-  private var messageHeight: NSLayoutConstraint?
+  private let checkingLabel = NovaUI.label("正在校验…", font: NovaUI.captionFont, color: .secondaryLabelColor)
+
+  // Right pane
+  private let detailScroll = NSScrollView()
+  private let detailDocument = NovaPluginsFlippedView()
+  private let detailStack = NovaUI.vstack([], spacing: 14)
+  private let emptyDetailLabel = NovaUI.label("从左侧选择一个插件查看详情", color: .secondaryLabelColor)
+
+  private let messageSeparator = NovaUI.separator()
+  private let messageContainer = NSView()
+  private let messageField = NSTextField(wrappingLabelWithString: "")
+  private let messageScroll = NSScrollView()
+  private let messageDismiss = NSButton()
+  private var messageHeightConstraint: NSLayoutConstraint?
+
+  private let openFolderButton = NSButton(title: "打开所在文件夹", target: nil, action: nil)
+  private let deleteButton = NSButton(title: "删除", target: nil, action: nil)
+
   private var subscriptions = Set<AnyCancellable>()
   private var observers = [NSObjectProtocol]()
   private var scheduled = false
-  private static let textWidth = NovaUI.contentWidth - 110
-  private var shownSignature = [String]()
 
-  /// 一行画出来要用到的全部内容，比较它决定要不要重载列表。
-  private static func signature(_ row: Row) -> String {
+  private var selected: NovaPlugin? { store.plugins.first { $0.key == selectedKey } }
+
+  private static func rowSignature(_ row: Row) -> String {
     switch row {
     case .header(let title): return "#" + title
     case .plugin(let plugin):
       let store = NovaPluginStore.shared
-      return [plugin.key, plugin.name, plugin.version, plugin.author, plugin.license, plugin.source,
-              String(plugin.overrides), String(plugin.usable && store.inUse(plugin)), String(store.isEnabled(plugin))]
-        .joined(separator: "\u{1f}") + plugin.problems.joined(separator: "\u{1f}")
+      return [
+        plugin.key, plugin.name, plugin.version, String(plugin.overrides),
+        String(plugin.usable), String(plugin.usable && store.inUse(plugin)),
+        String(store.isEnabled(plugin))
+      ].joined(separator: "\u{1f}")
     }
   }
 
-  override init(title: String) {
-    messageScroll = NovaUI.scrolling(message)
-    super.init(title: title)
+  private static func pluginDetailSignature(_ plugin: NovaPlugin?) -> String {
+    guard let plugin else { return "<none>" }
+    let store = NovaPluginStore.shared
+    return [
+      plugin.key, plugin.name, plugin.type, plugin.version, plugin.author, plugin.license,
+      plugin.homepage, plugin.source, plugin.description, plugin.readme,
+      plugin.modelArch, plugin.modelTau, plugin.modelRepickTau, String(plugin.modelSizeBytes), plugin.modelEval,
+      String(plugin.overrides), String(plugin.usable && store.inUse(plugin)), String(store.isEnabled(plugin)),
+      plugin.problems.joined(separator: "\u{1f}")
+    ].joined(separator: "\u{1e}")
   }
 
-  private var selected: NovaPlugin? { store.plugins.first { $0.key == selectedKey } }
+  override func loadView() {
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 860, height: 560))
+    view = root
 
-  override func build() {
-    stack.spacing = 12
-    stack.addArrangedSubview(NovaUI.wrapping(
-      "插件只含码表数据（双拼方案、形码方案、辅助码、词库），不带程序。打开的插件出现在「输入方式」里，词库插件即时生效。导入的插件放在设置文件夹的 plugins 里，和内置的同名时用导入的。",
-      width: NovaUI.contentWidth))
+    splitView.isVertical = true
+    splitView.dividerStyle = .thin
+    splitView.delegate = self
+    splitView.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(splitView)
+    NSLayoutConstraint.activate([
+      splitView.topAnchor.constraint(equalTo: root.topAnchor),
+      splitView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+      splitView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+      splitView.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+    ])
+
+    buildLeftPane()
+    buildRightPane()
+    splitView.addArrangedSubview(leftPane)
+    splitView.addArrangedSubview(rightPane)
+    splitView.setHoldingPriority(.init(260), forSubviewAt: 0)
+    splitView.setHoldingPriority(.init(240), forSubviewAt: 1)
+
+    refresh(autoSelectIfNeeded: true)
+    bindEvents()
+  }
+
+  override func viewDidLayout() {
+    super.viewDidLayout()
+    if !didSetInitialSplit && splitView.bounds.width >= 660 {
+      didSetInitialSplit = true
+      splitView.setPosition(300, ofDividerAt: 0)
+    }
+  }
+
+  func willOpen() {
+    refresh(autoSelectIfNeeded: true)
+  }
+
+  // MARK: - Build UI
+
+  private func buildLeftPane() {
+    leftPane.translatesAutoresizingMaskIntoConstraints = false
+
+    searchField.placeholderString = "搜索插件…"
+    searchField.delegate = self
+    searchField.sendsSearchStringImmediately = true
+    searchField.sendsWholeSearchString = false
+    searchField.controlSize = .regular
+    searchField.translatesAutoresizingMaskIntoConstraints = false
+    searchField.onAction { [weak self] _ in self?.refresh(autoSelectIfNeeded: false) }
+
+    let topSep = NovaUI.separator()
+    topSep.translatesAutoresizingMaskIntoConstraints = false
 
     let column = NSTableColumn(identifier: .init("plugin"))
     column.resizingMask = .autoresizingMask
     table.addTableColumn(column)
     table.headerView = nil
-    table.usesAutomaticRowHeights = true
+    table.usesAutomaticRowHeights = false
     table.floatsGroupRows = false
-    table.style = .inset
-    table.intercellSpacing = NSSize(width: 0, height: 2)
-    table.gridStyleMask = .solidHorizontalGridLineMask
-    table.gridColor = .separatorColor.withAlphaComponent(0.35)
+    table.style = .plain
+    table.backgroundColor = .clear
+    table.intercellSpacing = NSSize(width: 0, height: 0)
     table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
     table.dataSource = self
     table.delegate = self
-    let list = NSScrollView()
-    list.documentView = table
-    list.hasVerticalScroller = true
-    list.autohidesScrollers = true
-    list.borderType = .bezelBorder
-    stack.addFullWidth(list)
-    list.heightAnchor.constraint(equalToConstant: 400).isActive = true
+
+    let listScroll = NSScrollView()
+    listScroll.documentView = table
+    listScroll.hasVerticalScroller = true
+    listScroll.autohidesScrollers = true
+    listScroll.borderType = .noBorder
+    listScroll.drawsBackground = false
+    listScroll.translatesAutoresizingMaskIntoConstraints = false
+
+    emptySearchLabel.isHidden = true
+    emptySearchLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    let bottomSep = NovaUI.separator()
+    bottomSep.translatesAutoresizingMaskIntoConstraints = false
+
+    importButton.bezelStyle = .rounded
+    importButton.controlSize = .small
+    importButton.onAction { [weak self] _ in self?.choose() }
+
+    folderButton.bezelStyle = .rounded
+    folderButton.controlSize = .small
+    folderButton.onAction { _ in
+      try? FileManager.default.createDirectory(at: NovaPluginStore.userDir, withIntermediateDirectories: true)
+      NSWorkspace.shared.open(NovaPluginStore.userDir)
+    }
 
     spinner.style = .spinning
     spinner.controlSize = .small
     spinner.isDisplayedWhenStopped = false
-    let importButton = NovaUI.button("导入插件…") { [weak self] _ in self?.choose() }
-    let deleteButton = NovaUI.button("删除") { [weak self] _ in self?.confirmDelete() }
-    let folder = NovaUI.button("打开插件文件夹") { _ in
-      try? FileManager.default.createDirectory(at: NovaPluginStore.userDir, withIntermediateDirectories: true)
-      NSWorkspace.shared.open(NovaPluginStore.userDir)
+
+    checkingLabel.lineBreakMode = .byTruncatingTail
+    checkingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    checkingLabel.isHidden = true
+
+    let leftBar = NovaUI.hstack([importButton, spinner, checkingLabel, NovaUI.spacer(), folderButton],
+                                spacing: 6, alignment: .centerY)
+    leftBar.translatesAutoresizingMaskIntoConstraints = false
+
+    leftPane.addSubview(searchField)
+    leftPane.addSubview(topSep)
+    leftPane.addSubview(listScroll)
+    leftPane.addSubview(emptySearchLabel)
+    leftPane.addSubview(bottomSep)
+    leftPane.addSubview(leftBar)
+
+    NSLayoutConstraint.activate([
+      searchField.topAnchor.constraint(equalTo: leftPane.topAnchor, constant: 10),
+      searchField.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor, constant: 10),
+      searchField.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor, constant: -10),
+
+      topSep.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 10),
+      topSep.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor),
+      topSep.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor),
+
+      listScroll.topAnchor.constraint(equalTo: topSep.bottomAnchor),
+      listScroll.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor),
+      listScroll.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor),
+      listScroll.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
+
+      emptySearchLabel.centerXAnchor.constraint(equalTo: listScroll.centerXAnchor),
+      emptySearchLabel.centerYAnchor.constraint(equalTo: listScroll.centerYAnchor),
+
+      bottomSep.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor),
+      bottomSep.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor),
+      bottomSep.bottomAnchor.constraint(equalTo: leftBar.topAnchor, constant: -8),
+
+      leftBar.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor, constant: 10),
+      leftBar.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor, constant: -10),
+      leftBar.bottomAnchor.constraint(equalTo: leftPane.bottomAnchor, constant: -8),
+      leftBar.heightAnchor.constraint(equalToConstant: 24)
+    ])
+  }
+
+  private func buildRightPane() {
+    rightPane.translatesAutoresizingMaskIntoConstraints = false
+
+    detailScroll.drawsBackground = false
+    detailScroll.hasVerticalScroller = true
+    detailScroll.autohidesScrollers = true
+    detailScroll.borderType = .noBorder
+    detailScroll.translatesAutoresizingMaskIntoConstraints = false
+
+    detailDocument.translatesAutoresizingMaskIntoConstraints = false
+    detailStack.translatesAutoresizingMaskIntoConstraints = false
+    detailDocument.addSubview(detailStack)
+    detailScroll.documentView = detailDocument
+
+    let clip = detailScroll.contentView
+    NSLayoutConstraint.activate([
+      detailDocument.topAnchor.constraint(equalTo: clip.topAnchor),
+      detailDocument.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+      detailDocument.widthAnchor.constraint(equalTo: clip.widthAnchor),
+      detailStack.topAnchor.constraint(equalTo: detailDocument.topAnchor, constant: 20),
+      detailStack.leadingAnchor.constraint(equalTo: detailDocument.leadingAnchor, constant: 22),
+      detailStack.trailingAnchor.constraint(equalTo: detailDocument.trailingAnchor, constant: -22),
+      detailStack.bottomAnchor.constraint(equalTo: detailDocument.bottomAnchor, constant: -20)
+    ])
+
+    emptyDetailLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    // Status message bar (collapsible)
+    messageSeparator.translatesAutoresizingMaskIntoConstraints = false
+    messageSeparator.isHidden = true
+
+    messageContainer.translatesAutoresizingMaskIntoConstraints = false
+    messageContainer.isHidden = true
+
+    messageField.font = NovaUI.captionFont
+    messageField.textColor = .secondaryLabelColor
+    messageField.isSelectable = true
+    messageField.lineBreakMode = .byWordWrapping
+    messageField.usesSingleLineMode = false
+    messageField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    messageField.translatesAutoresizingMaskIntoConstraints = false
+
+    let msgDoc = NovaPluginsFlippedView()
+    msgDoc.translatesAutoresizingMaskIntoConstraints = false
+    msgDoc.addSubview(messageField)
+
+    messageScroll.drawsBackground = false
+    messageScroll.hasVerticalScroller = true
+    messageScroll.autohidesScrollers = true
+    messageScroll.borderType = .noBorder
+    messageScroll.documentView = msgDoc
+    messageScroll.translatesAutoresizingMaskIntoConstraints = false
+
+    let msgClip = messageScroll.contentView
+    NSLayoutConstraint.activate([
+      msgDoc.topAnchor.constraint(equalTo: msgClip.topAnchor),
+      msgDoc.leadingAnchor.constraint(equalTo: msgClip.leadingAnchor),
+      msgDoc.widthAnchor.constraint(equalTo: msgClip.widthAnchor),
+      messageField.topAnchor.constraint(equalTo: msgDoc.topAnchor),
+      messageField.leadingAnchor.constraint(equalTo: msgDoc.leadingAnchor),
+      messageField.trailingAnchor.constraint(equalTo: msgDoc.trailingAnchor),
+      messageField.bottomAnchor.constraint(equalTo: msgDoc.bottomAnchor)
+    ])
+
+    messageDismiss.bezelStyle = .inline
+    messageDismiss.isBordered = false
+    messageDismiss.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "关闭提示")
+    messageDismiss.contentTintColor = .secondaryLabelColor
+    messageDismiss.translatesAutoresizingMaskIntoConstraints = false
+    messageDismiss.onAction { [weak self] _ in
+      self?.store.message = nil
+      self?.store.messageIsError = false
     }
-    self.importButton = importButton
-    self.deleteButton = deleteButton
-    stack.addFullWidth(NovaUI.hstack([importButton, deleteButton, spinner, checking, NovaUI.spacer(), folder], alignment: .centerY))
 
-    stack.addFullWidth(messageScroll)
-    messageHeight = messageScroll.heightAnchor.constraint(equalToConstant: 0)
-    messageHeight?.isActive = true
-    messageScroll.isHidden = true
+    messageContainer.addSubview(messageScroll)
+    messageContainer.addSubview(messageDismiss)
+    let msgHeight = messageScroll.heightAnchor.constraint(equalToConstant: 0)
+    messageHeightConstraint = msgHeight
+    NSLayoutConstraint.activate([
+      msgHeight,
+      messageScroll.topAnchor.constraint(equalTo: messageContainer.topAnchor, constant: 6),
+      messageScroll.leadingAnchor.constraint(equalTo: messageContainer.leadingAnchor, constant: 14),
+      messageScroll.trailingAnchor.constraint(equalTo: messageDismiss.leadingAnchor, constant: -6),
+      messageScroll.bottomAnchor.constraint(equalTo: messageContainer.bottomAnchor, constant: -6),
+      messageDismiss.trailingAnchor.constraint(equalTo: messageContainer.trailingAnchor, constant: -10),
+      messageDismiss.topAnchor.constraint(equalTo: messageContainer.topAnchor, constant: 6),
+      messageDismiss.widthAnchor.constraint(equalToConstant: 16),
+      messageDismiss.heightAnchor.constraint(equalToConstant: 16)
+    ])
 
-    refresh()
-    // @Published 在改值之前发通知：下一轮主线程再读，连着改几个值也只刷新一次。
+    // Bottom action bar (aligned with left bottom bar)
+    let actionSep = NovaUI.separator()
+    actionSep.translatesAutoresizingMaskIntoConstraints = false
+
+    openFolderButton.bezelStyle = .rounded
+    openFolderButton.controlSize = .small
+    openFolderButton.onAction { [weak self] _ in
+      guard let plugin = self?.selected else { return }
+      NSWorkspace.shared.activateFileViewerSelecting([plugin.url])
+    }
+
+    deleteButton.bezelStyle = .rounded
+    deleteButton.controlSize = .small
+    deleteButton.onAction { [weak self] _ in self?.confirmDelete() }
+
+    let rightBar = NovaUI.hstack([openFolderButton, NovaUI.spacer(), deleteButton], spacing: 8, alignment: .centerY)
+    rightBar.translatesAutoresizingMaskIntoConstraints = false
+
+    let statusStack = NSStackView(views: [messageSeparator, messageContainer])
+    statusStack.orientation = .vertical
+    statusStack.alignment = .leading
+    statusStack.spacing = 0
+    statusStack.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      messageSeparator.widthAnchor.constraint(equalTo: statusStack.widthAnchor),
+      messageContainer.widthAnchor.constraint(equalTo: statusStack.widthAnchor)
+    ])
+
+    rightPane.addSubview(detailScroll)
+    rightPane.addSubview(emptyDetailLabel)
+    rightPane.addSubview(statusStack)
+    rightPane.addSubview(actionSep)
+    rightPane.addSubview(rightBar)
+
+    NSLayoutConstraint.activate([
+      detailScroll.topAnchor.constraint(equalTo: rightPane.topAnchor),
+      detailScroll.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
+      detailScroll.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
+      detailScroll.bottomAnchor.constraint(equalTo: statusStack.topAnchor),
+
+      emptyDetailLabel.centerXAnchor.constraint(equalTo: detailScroll.centerXAnchor),
+      emptyDetailLabel.centerYAnchor.constraint(equalTo: detailScroll.centerYAnchor),
+
+      statusStack.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
+      statusStack.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
+      statusStack.bottomAnchor.constraint(equalTo: actionSep.topAnchor),
+
+      actionSep.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
+      actionSep.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
+      actionSep.bottomAnchor.constraint(equalTo: rightBar.topAnchor, constant: -8),
+
+      rightBar.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor, constant: 14),
+      rightBar.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor, constant: -14),
+      rightBar.bottomAnchor.constraint(equalTo: rightPane.bottomAnchor, constant: -8),
+      rightBar.heightAnchor.constraint(equalToConstant: 24)
+    ])
+  }
+
+  private func bindEvents() {
     store.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
-    // 正在用的插件关不掉：换辅助码编译中、编完，「正在使用」跟着变。进度每 0.1 秒一次，不跟。
+    store.$lastImportedKey.compactMap { $0 }.sink { [weak self] key in
+      guard let self else { return }
+      self.selectedKey = key
+      self.scheduleRefresh()
+    }.store(in: &subscriptions)
+
     let builder = NovaAuxBuilder.shared
     builder.$running.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
     builder.$target.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
@@ -253,72 +810,373 @@ final class NovaPluginsPane: NovaSettingsPane, NSTableViewDataSource, NSTableVie
     }
   }
 
+  deinit {
+    for observer in observers { NotificationCenter.default.removeObserver(observer) }
+  }
+
   private func scheduleRefresh() {
     guard !scheduled else { return }
     scheduled = true
     DispatchQueue.main.async {
       self.scheduled = false
-      self.refresh()
+      self.refresh(autoSelectIfNeeded: false)
     }
   }
 
-  private func refresh() {
-    let plugins = store.plugins
-    var rows = [Row]()
-    let knownTypes: Set<String> = ["shuangpin", "table", "aux", "dict", "theme", "keymap", "phrase", "hook", "algebra"]
-    let alwaysShow: Set<String> = ["双拼方案", "形码方案", "辅助码", "词库"]
-    let groups: [(String, [NovaPlugin])] = [
-      ("双拼方案", plugins.filter { $0.type == "shuangpin" }),
-      ("形码方案", plugins.filter { $0.type == "table" }),
-      ("辅助码", plugins.filter { $0.type == "aux" }),
-      ("词库", plugins.filter { $0.type == "dict" }),
-      ("主题", plugins.filter { $0.type == "theme" }),
-      ("键位映射", plugins.filter { $0.type == "keymap" }),
-      ("短语", plugins.filter { $0.type == "phrase" }),
-      ("规则", plugins.filter { $0.type == "algebra" }),
-      ("Lua 钩子", plugins.filter { $0.type == "hook" }),
-      ("其他", plugins.filter { !knownTypes.contains($0.type) })
-    ]
-    for (title, items) in groups where !items.isEmpty || alwaysShow.contains(title) {
-      rows.append(.header(title))
-      rows += items.map { .plugin($0) }
+  // MARK: - Refresh & Filtering
+
+  private func filteredPlugins() -> [NovaPlugin] {
+    let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !query.isEmpty else { return store.plugins }
+    return store.plugins.filter { plugin in
+      plugin.name.lowercased().contains(query)
+        || plugin.id.lowercased().contains(query)
+        || plugin.description.lowercased().contains(query)
+        || plugin.author.lowercased().contains(query)
+        || plugin.typeName.lowercased().contains(query)
     }
-    // 行的内容没变（只是别的设置变了）就不重载列表：重载要重新算每一行的高度。
-    let signature = rows.map(Self.signature)
+  }
+
+  private func refresh(autoSelectIfNeeded: Bool) {
+    let plugins = filteredPlugins()
+    var newRows = [Row]()
+    for group in Self.groupOrder {
+      let items = plugins.filter { $0.type == group.type }
+      if !items.isEmpty {
+        newRows.append(.header(group.title))
+        newRows += items.map { .plugin($0) }
+      }
+    }
+    let others = plugins.filter { !Self.knownTypes.contains($0.type) }
+    if !others.isEmpty {
+      newRows.append(.header("其他"))
+      newRows += others.map { .plugin($0) }
+    }
+
+    emptySearchLabel.isHidden = !newRows.isEmpty
+
+    let signature = newRows.map(Self.rowSignature)
     if signature != shownSignature {
       shownSignature = signature
-      self.rows = rows
+      rows = newRows
       table.reloadData()
     }
-    let key = selectedKey
-    if let key, let index = rows.firstIndex(where: { if case .plugin(let plugin) = $0 { plugin.key == key } else { false } }) {
-      table.selectRowIndexes([index], byExtendingSelection: false)
-    } else {
-      selectedKey = nil
+
+    if let key = selectedKey,
+       let index = rows.firstIndex(where: { if case .plugin(let p) = $0 { return p.key == key } else { return false } }) {
+      if table.selectedRow != index {
+        table.selectRowIndexes([index], byExtendingSelection: false)
+      }
+    } else if autoSelectIfNeeded || (selectedKey != nil && selected == nil) {
+      if let firstIdx = rows.firstIndex(where: { if case .plugin = $0 { return true } else { return false } }),
+         case .plugin(let first) = rows[firstIdx] {
+        selectedKey = first.key
+        table.selectRowIndexes([firstIdx], byExtendingSelection: false)
+      } else {
+        selectedKey = nil
+        table.deselectAll(nil)
+      }
+    } else if selectedKey == nil {
       table.deselectAll(nil)
     }
+
     updateControls()
+    updateDetail()
   }
 
   private func updateControls() {
-    importButton?.isEnabled = !store.importing
-    deleteButton?.isEnabled = selected.map { !$0.builtin } == true && pendingDelete == nil
-    checking.isHidden = !store.importing
+    importButton.isEnabled = !store.importing
+    checkingLabel.isHidden = !store.importing
     if store.importing { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+
+    openFolderButton.isEnabled = selected != nil
+    deleteButton.isEnabled = selected.map { !$0.builtin } == true && pendingDelete == nil
+
     let text = store.message ?? ""
-    // 选中过的文字在字段编辑器里：先收起，不然改了 stringValue 还显示旧的。
-    if message.currentEditor() != nil { message.abortEditing() }
-    if message.stringValue != text { message.stringValue = text }
-    message.textColor = store.messageIsError ? .systemRed : .secondaryLabelColor
-    let height = text.isEmpty ? 0 : min(ceil(message.fittingSize.height), 90)
-    if messageScroll.isHidden != text.isEmpty || messageHeight?.constant != height {
-      messageScroll.isHidden = text.isEmpty
-      messageHeight?.constant = height
-      refit()
+    if messageField.currentEditor() != nil { messageField.abortEditing() }
+    if messageField.stringValue != text { messageField.stringValue = text }
+    messageField.textColor = store.messageIsError ? .systemRed : .secondaryLabelColor
+
+    let empty = text.isEmpty
+    messageSeparator.isHidden = empty
+    messageContainer.isHidden = empty
+    if !empty {
+      let availWidth = max(200, rightPane.bounds.width - 52)
+      messageField.preferredMaxLayoutWidth = availWidth
+      let needed = min(ceil(messageField.fittingSize.height) + 4, 72)
+      messageHeightConstraint?.constant = max(18, needed)
+    } else {
+      messageHeightConstraint?.constant = 0
     }
   }
 
-  // MARK: 列表
+  // MARK: - Right Detail Pane
+
+  private func updateDetail() {
+    let plugin = selected
+    let sig = Self.pluginDetailSignature(plugin)
+    guard sig != detailSignature else { return }
+    detailSignature = sig
+
+    detailStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+    guard let plugin else {
+      emptyDetailLabel.isHidden = false
+      detailScroll.isHidden = true
+      return
+    }
+    emptyDetailLabel.isHidden = true
+    detailScroll.isHidden = false
+
+    let inUse = plugin.usable && store.inUse(plugin)
+
+    // Header: Title + subtitle/badges on left, NSSwitch on right
+    let titleLabel = NSTextField(wrappingLabelWithString: plugin.name)
+    titleLabel.font = NSFont.boldSystemFont(ofSize: 18)
+    titleLabel.textColor = .labelColor
+    titleLabel.isSelectable = true
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    var subItems: [NSView] = [NovaUI.label(plugin.typeName, font: NovaUI.captionFont, color: .secondaryLabelColor)]
+    if !plugin.version.isEmpty {
+      subItems.append(NovaUI.label("v\(plugin.version)", font: NovaUI.captionFont, color: .secondaryLabelColor))
+    }
+    subItems.append(badge(for: plugin))
+    if !plugin.usable {
+      subItems.append(NovaBadgeView("校验未通过", textColor: .systemRed, fill: NSColor.systemRed.withAlphaComponent(0.12)))
+    }
+    let subtitleRow = NovaUI.hstack(subItems, spacing: 6, alignment: .centerY)
+    let titleBlock = NovaUI.vstack([titleLabel, subtitleRow], spacing: 4)
+    titleBlock.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    let detailSwitch = NSSwitch()
+    detailSwitch.controlSize = .regular
+    detailSwitch.state = inUse || store.isEnabled(plugin) ? .on : .off
+    detailSwitch.isEnabled = !inUse && plugin.usable
+    detailSwitch.setContentHuggingPriority(.required, for: .horizontal)
+    detailSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
+    detailSwitch.onAction { [weak self] control in
+      let on = (control as? NSSwitch)?.state == .on
+      if !(self?.store.setEnabled(plugin, on) ?? false) {
+        self?.scheduleRefresh()
+      }
+    }
+
+    let headerRow = NovaUI.hstack([titleBlock, NovaUI.spacer(), detailSwitch], spacing: 12, alignment: .centerY)
+    detailStack.addFullWidth(headerRow)
+
+    if inUse {
+      let note = NovaUI.label("正在使用，先在「输入方式」里换一个再关", font: NovaUI.captionFont, color: .secondaryLabelColor)
+      detailStack.addArrangedSubview(note)
+    }
+
+    if !plugin.description.isEmpty {
+      let desc = NSTextField(wrappingLabelWithString: plugin.description)
+      desc.font = NovaUI.bodyFont
+      desc.textColor = .labelColor
+      desc.isSelectable = true
+      desc.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      detailStack.addFullWidth(desc)
+    }
+
+    // Metadata block
+    var metaRows = [NSView]()
+    metaRows.append(metaRow("ID", value: plugin.id, monospace: true))
+    if !plugin.author.isEmpty { metaRows.append(metaRow("作者", value: plugin.author)) }
+    if !plugin.license.isEmpty { metaRows.append(metaRow("许可", value: plugin.license)) }
+    if !plugin.source.isEmpty { metaRows.append(metaRow("来源", value: plugin.source)) }
+    if let url = validHTTPURL(plugin.homepage) {
+      let link = NovaLinkButton(title: url.absoluteString, url: url.absoluteString)
+      link.attributedTitle = NSAttributedString(string: url.absoluteString, attributes: [
+        .foregroundColor: NSColor.linkColor,
+        .font: NovaUI.calloutFont
+      ])
+      link.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      metaRows.append(metaRow("主页", view: link))
+    }
+    if plugin.type == "model" {
+      if !plugin.modelArch.isEmpty {
+        metaRows.append(metaRow("架构", value: plugin.modelArch, monospace: true))
+      }
+      metaRows.append(metaRow("大小", value: NovaPluginStore.formatSizeMB(plugin.modelSizeBytes)))
+      if !plugin.modelEval.isEmpty {
+        metaRows.append(metaRow("自报评测", value: plugin.modelEval))
+      }
+      var taus = [String]()
+      if !plugin.modelTau.isEmpty { taus.append("tau \(plugin.modelTau)") }
+      if !plugin.modelRepickTau.isEmpty { taus.append("repick_tau \(plugin.modelRepickTau)") }
+      if !taus.isEmpty {
+        metaRows.append(metaRow("阈值", value: taus.joined(separator: " · "), monospace: true))
+      }
+    }
+
+    if !metaRows.isEmpty {
+      let card = NovaRoundedBox()
+      card.radius = 8
+      card.fill = { NSColor.secondaryLabelColor.withAlphaComponent(0.06) }
+      let inner = NovaUI.vstack([], spacing: 6)
+      for row in metaRows { inner.addFullWidth(row) }
+      inner.translatesAutoresizingMaskIntoConstraints = false
+      card.addSubview(inner)
+      NSLayoutConstraint.activate([
+        inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+        inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+        inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+        inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10)
+      ])
+      detailStack.addFullWidth(card)
+    }
+
+    // Problems block
+    if !plugin.problems.isEmpty {
+      let box = NovaRoundedBox()
+      box.radius = 8
+      box.fill = { NSColor.systemRed.withAlphaComponent(0.08) }
+      var items: [NSView] = [NovaUI.label("校验问题", font: NovaUI.headlineFont, color: .systemRed)]
+      for problem in plugin.problems {
+        let p = NSTextField(wrappingLabelWithString: "• " + problem)
+        p.font = NovaUI.calloutFont
+        p.textColor = .systemRed
+        p.isSelectable = true
+        p.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        items.append(p)
+      }
+      let inner = NovaUI.vstack(items, spacing: 4)
+      inner.translatesAutoresizingMaskIntoConstraints = false
+      box.addSubview(inner)
+      NSLayoutConstraint.activate([
+        inner.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
+        inner.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+        inner.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+        inner.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10)
+      ])
+      detailStack.addFullWidth(box)
+    }
+
+    // README.md section
+    detailStack.addFullWidth(NovaUI.separator())
+    detailStack.addArrangedSubview(NovaUI.headline("README.md"))
+    if plugin.readme.isEmpty {
+      let fallback = NovaUI.label("这个插件没有附带 README.md 说明。", font: NovaUI.calloutFont, color: .secondaryLabelColor)
+      detailStack.addArrangedSubview(fallback)
+    } else {
+      let box = NovaRoundedBox()
+      box.radius = 8
+      box.fill = { NSColor.textBackgroundColor.withAlphaComponent(0.55) }
+      let textView = NovaAutoSizingTextView()
+      textView.textStorage?.setAttributedString(Self.attributedReadme(plugin.readme))
+      textView.translatesAutoresizingMaskIntoConstraints = false
+      box.addSubview(textView)
+      NSLayoutConstraint.activate([
+        textView.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
+        textView.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 2),
+        textView.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -2),
+        textView.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2)
+      ])
+      detailStack.addFullWidth(box)
+    }
+
+    // 切插件后滚回顶部。
+    detailScroll.contentView.scroll(to: .zero)
+    detailScroll.reflectScrolledClipView(detailScroll.contentView)
+  }
+
+  private func badge(for plugin: NovaPlugin) -> NovaBadgeView {
+    if plugin.builtin {
+      return NovaBadgeView("内置", textColor: .secondaryLabelColor, fill: NSColor.quaternaryLabelColor)
+    } else if plugin.overrides {
+      return NovaBadgeView("替换内置", textColor: .controlAccentColor, fill: NSColor.controlAccentColor.withAlphaComponent(0.14))
+    } else {
+      return NovaBadgeView("已导入", textColor: .controlAccentColor, fill: NSColor.controlAccentColor.withAlphaComponent(0.14))
+    }
+  }
+
+  private func metaRow(_ title: String, value: String, monospace: Bool = false) -> NSView {
+    let field = NSTextField(wrappingLabelWithString: value)
+    field.font = monospace ? .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize + 1, weight: .regular) : NovaUI.calloutFont
+    field.textColor = .labelColor
+    field.isSelectable = true
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    return metaRow(title, view: field)
+  }
+
+  private func metaRow(_ title: String, view content: NSView) -> NSView {
+    let container = NSView()
+    container.translatesAutoresizingMaskIntoConstraints = false
+    let keyLabel = NovaUI.label(title, font: NovaUI.calloutFont, color: .secondaryLabelColor)
+    keyLabel.alignment = .left
+    keyLabel.translatesAutoresizingMaskIntoConstraints = false
+    content.translatesAutoresizingMaskIntoConstraints = false
+    content.setContentHuggingPriority(.init(1), for: .horizontal)
+    container.addSubview(keyLabel)
+    container.addSubview(content)
+    NSLayoutConstraint.activate([
+      keyLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      keyLabel.widthAnchor.constraint(equalToConstant: 60),
+      keyLabel.firstBaselineAnchor.constraint(equalTo: content.firstBaselineAnchor),
+      content.leadingAnchor.constraint(equalTo: keyLabel.trailingAnchor, constant: 10),
+      content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      content.topAnchor.constraint(equalTo: container.topAnchor),
+      content.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+    ])
+    return container
+  }
+
+  private func validHTTPURL(_ raw: String) -> URL? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          let url = URL(string: trimmed),
+          let scheme = url.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          url.host != nil else { return nil }
+    return url
+  }
+
+  private static func attributedReadme(_ text: String) -> NSAttributedString {
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = 3
+    let base = NSMutableAttributedString(string: text, attributes: [
+      .font: NSFont.systemFont(ofSize: 12.5),
+      .foregroundColor: NSColor.labelColor,
+      .paragraphStyle: style
+    ])
+    let fullRange = NSRange(location: 0, length: (text as NSString).length)
+    linkDetector?.enumerateMatches(in: text, options: [], range: fullRange) { match, _, _ in
+      guard let match, let url = match.url,
+            let scheme = url.scheme?.lowercased(),
+            scheme == "http" || scheme == "https" else { return }
+      base.addAttributes([
+        .link: url,
+        .foregroundColor: NSColor.linkColor,
+        .underlineStyle: NSUnderlineStyle.single.rawValue
+      ], range: match.range)
+    }
+    return base
+  }
+
+  // MARK: - NSSplitViewDelegate
+
+  func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+    240
+  }
+
+  func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+    min(420, max(240, splitView.bounds.width - 420))
+  }
+
+  func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
+    if view === leftPane {
+      return splitView.bounds.width < leftPane.frame.width + 420
+    }
+    return true
+  }
+
+  // MARK: - NSSearchFieldDelegate
+
+  func controlTextDidChange(_ obj: Notification) {
+    refresh(autoSelectIfNeeded: false)
+  }
+
+  // MARK: - NSTableViewDataSource / Delegate
 
   func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
@@ -332,79 +1190,115 @@ final class NovaPluginsPane: NovaSettingsPane, NSTableViewDataSource, NSTableVie
     return false
   }
 
+  func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+    switch rows[row] {
+    case .header: return 26
+    case .plugin(let plugin):
+      let hasCaption = (plugin.usable && store.inUse(plugin)) || !plugin.usable
+      return hasCaption ? 46 : 34
+    }
+  }
+
   func tableViewSelectionDidChange(_ notification: Notification) {
     let row = table.selectedRow
-    if row >= 0, case .plugin(let plugin) = rows[row] { selectedKey = plugin.key } else { selectedKey = nil }
+    if row >= 0, row < rows.count, case .plugin(let plugin) = rows[row] {
+      selectedKey = plugin.key
+    } else {
+      selectedKey = nil
+    }
     updateControls()
+    updateDetail()
+  }
+
+  func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+    NovaPluginRowView()
   }
 
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
     switch rows[row] {
     case .header(let title):
       let cell = NSTableCellView()
-      let label = NovaUI.label(title, font: NovaUI.headlineFont, color: .secondaryLabelColor)
+      let label = NovaUI.label(title, font: NSFont.systemFont(ofSize: 11, weight: .semibold), color: .secondaryLabelColor)
       label.translatesAutoresizingMaskIntoConstraints = false
       cell.addSubview(label)
       NSLayoutConstraint.activate([
-        label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-        label.topAnchor.constraint(equalTo: cell.topAnchor, constant: 12),
-        label.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -4)
+        label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 12),
+        label.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -12),
+        label.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -3)
       ])
       return cell
+
     case .plugin(let plugin):
-      return cell(plugin)
+      return compactCell(plugin)
     }
   }
 
-  private func cell(_ plugin: NovaPlugin) -> NSView {
+  private func compactCell(_ plugin: NovaPlugin) -> NSView {
     let inUse = plugin.usable && store.inUse(plugin)
-    let small = NovaUI.captionFont
-    var title: [NSView] = [NovaUI.label(plugin.name, font: NovaUI.headlineFont),
-                           NovaUI.label(plugin.builtin ? "内置" : plugin.overrides ? "已导入，替换内置" : "已导入",
-                                        font: small, color: .secondaryLabelColor)]
-    if !plugin.version.isEmpty { title.append(NovaUI.label(plugin.version, font: small, color: .secondaryLabelColor)) }
-    var lines: [NSView] = [NovaUI.hstack(title, spacing: 6),
-                           NovaUI.label("作者：\(plugin.author)　许可：\(plugin.license)", font: small, color: .secondaryLabelColor)]
-    if !plugin.source.isEmpty {
-      let source = NovaUI.wrapping("来源：\(plugin.source)", width: Self.textWidth, font: small)
-      source.maximumNumberOfLines = 2
-      source.lineBreakMode = .byTruncatingTail
-      lines.append(source)
+
+    let nameLabel = NovaUI.label(plugin.name, font: NSFont.systemFont(ofSize: 13, weight: .medium), color: .labelColor)
+    nameLabel.lineBreakMode = .byTruncatingTail
+    nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    let titleLine = NovaUI.hstack([nameLabel, badge(for: plugin)], spacing: 6, alignment: .centerY)
+    titleLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    var lines: [NSView] = [titleLine]
+    if inUse {
+      let caption = NovaUI.label("正在使用", font: NSFont.systemFont(ofSize: 10.5), color: .secondaryLabelColor)
+      caption.lineBreakMode = .byTruncatingTail
+      lines.append(caption)
+    } else if !plugin.usable {
+      let caption = NovaUI.label("校验未通过", font: NSFont.systemFont(ofSize: 10.5), color: .systemRed)
+      caption.lineBreakMode = .byTruncatingTail
+      lines.append(caption)
     }
-    if inUse { lines.append(NovaUI.label("正在使用，先在「输入方式」里换一个再关", font: small, color: .secondaryLabelColor)) }
-    lines += plugin.problems.map { NovaUI.wrapping($0, width: Self.textWidth, font: small, color: .systemRed) }
+
+    let leftCol = NovaUI.vstack(lines, spacing: 2)
+    leftCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
     let toggle = NSSwitch()
     toggle.controlSize = .small
     toggle.state = inUse || store.isEnabled(plugin) ? .on : .off
     toggle.isEnabled = !inUse && plugin.usable
+    toggle.setContentHuggingPriority(.required, for: .horizontal)
+    toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
     toggle.onAction { [weak self] control in
       let on = (control as? NSSwitch)?.state == .on
-      // 正在用的关不掉：setEnabled 返回 false 时按实际状态重画。
-      if !(self?.store.setEnabled(plugin, on) ?? false) { self?.scheduleRefresh() }
+      if !(self?.store.setEnabled(plugin, on) ?? false) {
+        self?.scheduleRefresh()
+      }
     }
-    let row = NovaUI.hstack([NovaUI.vstack(lines, spacing: 3), NovaUI.spacer(), toggle], spacing: 14, alignment: .centerY)
-    row.translatesAutoresizingMaskIntoConstraints = false
+
+    let rowStack = NovaUI.hstack([leftCol, NovaUI.spacer(), toggle], spacing: 8, alignment: .centerY)
+    rowStack.translatesAutoresizingMaskIntoConstraints = false
+
     let cell = NSTableCellView()
-    cell.addSubview(row)
+    cell.addSubview(rowStack)
     NSLayoutConstraint.activate([
-      row.topAnchor.constraint(equalTo: cell.topAnchor, constant: 8),
-      row.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -8),
-      row.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-      row.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8)
+      rowStack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 12),
+      rowStack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -12),
+      rowStack.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
     ])
     return cell
   }
 
-  // MARK: 导入、删除
+  // MARK: - Import / Delete
 
   private func confirmDelete() {
-    guard pendingDelete == nil, let plugin = selected, !plugin.builtin, let window = view.window else { return }
+    guard pendingDelete == nil, let plugin = selected, !plugin.builtin,
+          let window = view.window ?? NovaPluginsWindow.shared.window else { return }
     pendingDelete = plugin
     updateControls()
     let alert = NSAlert()
     alert.messageText = "删除插件「\(plugin.name)」？"
-    alert.informativeText = plugin.overrides ? "删除后回到内置的同名方案。" : "正在用它的话，会换回自然码。"
+    if plugin.overrides {
+      alert.informativeText = "删除后回到内置的同名方案。"
+    } else if plugin.type == "model" {
+      alert.informativeText = "删除后将回到 Nova 默认模型。"
+    } else {
+      alert.informativeText = "正在用它的话，会换回自然码。"
+    }
     alert.addButton(withTitle: "删除").hasDestructiveAction = true
     alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     alert.beginSheetModal(for: window) { [weak self] response in

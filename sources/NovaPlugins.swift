@@ -204,10 +204,17 @@ struct NovaPluginCheck {
     "phrase": "phrases.tsv",
     "hook": "hook.lua",
     "algebra": "rules.tsv",
+    "model": "model.gguf",
   ]
   /// 插件只是数据：带这些扩展名的文件一律拒绝。
   static let forbidden: Set<String> = ["lua", "py", "pyc", "sh", "bash", "zsh", "command", "js", "mjs", "rb", "pl",
                                        "so", "dylib", "dll", "exe", "bat", "cmd", "ps1", "app", "jar", "scpt", "bin"]
+  /// 只有模型插件可以带这些扩展名。
+  static let modelOnlyExtensions: Set<String> = ["gguf", "json"]
+  /// 可选 README.md 上限：256 KB。
+  static let readmeMaxBytes = 256 * 1024
+  /// 默认版本号（与 novaplugin.py 的 NOVA_VERSION、NovaPlugins.h 的 kNovaVersion 保持一致）。
+  static let novaVersion = "1.0.6"
   /// 打包工具顺手带进来的，忽略。
   static let ignored: Set<String> = [".DS_Store", "__MACOSX"]
   /// 不能用作插件 id：全拼是 Nova 自己的输入方式。
@@ -241,7 +248,7 @@ struct NovaPluginCheck {
 
   /// files：插件里除 manifest.yaml 以外的文件。syllables：nova_quanpin.txt 的「音节 → 自然码编码」。
   init(files: [String: Data], manifestText: String, folderName: String? = nil,
-       syllables: [String: String]?, base: NovaBaseChars?, novaVersion: String) {
+       syllables: [String: String]?, base: NovaBaseChars?, novaVersion: String = NovaPluginCheck.novaVersion) {
     let (m, parseErrors) = NovaManifest.parse(manifestText)
     manifest = m
     errors = parseErrors
@@ -255,8 +262,6 @@ struct NovaPluginCheck {
     let type = m["type"] ?? ""
     if !Self.types.contains(type) {
       errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model")
-    } else if type == "model" {
-      errors.append("模型插件要等 Nova 1.0.6")
     }
     if let minNova = m["min_nova"], Self.versionTuple(novaVersion).lexicographicallyPrecedes(Self.versionTuple(minNova)) {
       errors.append("要 Nova \(minNova) 以上")
@@ -276,6 +281,7 @@ struct NovaPluginCheck {
         else if type == "phrase" { checkPhrase(data) }
         else if type == "hook" { checkHook(data) }
         else if type == "algebra" { checkAlgebra(data) }
+        else if type == "model" { checkModel(data) }
       } else {
         errors.append("\(type) 插件要有 \(need)")
       }
@@ -289,13 +295,23 @@ struct NovaPluginCheck {
     }
     let type = manifest["type"] ?? ""
     for name in files.keys.sorted() {
+      let data = files[name]!
       let ext = (name as NSString).pathExtension.lowercased()
       if Self.forbidden.contains(ext) && !(type == "hook" && name == "hook.lua") {
         errors.append("\(name)：插件只能带数据，不能带脚本或可执行文件")
+      } else if Self.modelOnlyExtensions.contains(ext) && type != "model" {
+        errors.append("\(name)：只有模型插件可以带 .\(ext) 文件")
       } else if let hash = listed[name] {
-        if hash.lowercased() != Self.sha256(files[name]!) { errors.append("\(name) 的 SHA-256 和 manifest 不符") }
+        if hash.lowercased() != Self.sha256(data) { errors.append("\(name) 的 SHA-256 和 manifest 不符") }
       } else {
         errors.append("\(name) 不在 manifest 的 files 里")
+      }
+      if name == "README.md" {
+        if data.count > Self.readmeMaxBytes {
+          errors.append("README.md 太大（不能超过 256 KB）")
+        } else if String(data: data, encoding: .utf8) == nil {
+          errors.append("README.md 不是 UTF-8")
+        }
       }
     }
     for name in listed.keys.sorted() where files[name] == nil {
@@ -684,6 +700,54 @@ struct NovaPluginCheck {
       errors.append("hook.lua 禁止使用沙盒外全局符号：\(label)")
     }
   }
+
+  private static func isUnitOpenFloat(_ s: String) -> Bool {
+    let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+    guard parts[0].utf8.allSatisfy({ $0 == 0x30 }) else { return false }
+    var hasNonZero = false
+    for b in parts[1].utf8 {
+      if b < 0x30 || b > 0x39 { return false }
+      if b != 0x30 { hasNonZero = true }
+    }
+    return hasNonZero
+  }
+
+  private mutating func checkModel(_ data: Data) {
+    if data.isEmpty {
+      errors.append("model.gguf 为空")
+    } else if data.count < 4 || data.prefix(4) != Data([0x47, 0x47, 0x55, 0x46]) {
+      errors.append("model.gguf 不是有效的 GGUF 文件（文件头不是 GGUF）")
+    }
+    if manifest.keys.contains("arch") {
+      let arch = manifest["arch"] ?? ""
+      if arch != "gpt2" && arch != "llama" {
+        errors.append("arch 只能是 gpt2 或 llama，现在是 \(arch)")
+      }
+    }
+    if manifest.keys.contains("tokenizer") {
+      let tok = manifest["tokenizer"] ?? ""
+      if tok.isEmpty || !Self.matches(Self.filePattern, tok) {
+        errors.append("tokenizer 应为插件内的文件名，现在是 \(tok)")
+      } else if manifest.maps["files"]?[tok] == nil {
+        errors.append("tokenizer 指定的 \(tok) 不在 manifest 的 files 里")
+      }
+    }
+    if manifest.keys.contains("context") {
+      let ctx = manifest["context"] ?? ""
+      let allDigits = !ctx.isEmpty && ctx.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+      let hasNonZero = ctx.utf8.contains { $0 >= 0x31 && $0 <= 0x39 }
+      if !allDigits || !hasNonZero {
+        errors.append("context 应为正整数，现在是 \(ctx)")
+      }
+    }
+    for key in ["tau", "repick_tau"] where manifest.keys.contains(key) {
+      let val = manifest[key] ?? ""
+      if !Self.isUnitOpenFloat(val) {
+        errors.append("\(key) 应为 0 到 1 之间的小数，现在是 \(val)")
+      }
+    }
+  }
 }
 
 // MARK: - SHA-256
@@ -713,6 +777,14 @@ struct NovaPlugin: Identifiable, Hashable {
   let label: String
   let url: URL
   let builtin: Bool
+  /// 可选的插件说明文档（README.md）。
+  var readme = ""
+  /// 模型插件元数据（type == "model" 时有效）。
+  var modelArch = ""
+  var modelTau = ""
+  var modelRepickTau = ""
+  var modelSizeBytes: Int64 = 0
+  var modelEval = ""
   /// 用户插件，id 和某个内置插件相同（盖住了它）。
   var overrides = false
   /// 不能用的原因（文件缺了、改过）。非空时不出现在输入方式、辅助码的选项里。
@@ -732,6 +804,7 @@ struct NovaPlugin: Identifiable, Hashable {
     case "phrase": return "短语"
     case "hook": return "Lua 钩子"
     case "algebra": return "规则"
+    case "model": return "语言模型"
     default: return type
     }
   }
@@ -768,7 +841,7 @@ enum NovaPlugins {
   }
 
   /// 列出 builtin、user 两个目录下的插件，用户的盖住同 id 的内置。只核对文件和 SHA-256，不查覆盖率。
-  static func scan(builtin: URL?, user: URL?, novaVersion: String) -> [NovaPlugin] {
+  static func scan(builtin: URL?, user: URL?, novaVersion: String = NovaPluginCheck.novaVersion) -> [NovaPlugin] {
     var byID = [String: NovaPlugin]()
     for (root, isBuiltin) in [(builtin, true), (user, false)] {
       guard let root, let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { continue }
@@ -785,6 +858,24 @@ enum NovaPlugins {
                                 author: m["author"] ?? "", license: m["license"] ?? "", homepage: m["homepage"] ?? "",
                                 source: m["source"] ?? "", description: m["description"] ?? "",
                                 label: m["label"] ?? m["name"] ?? name, url: dir, builtin: isBuiltin)
+        if let readmeData = files["README.md"], readmeData.count <= NovaPluginCheck.readmeMaxBytes,
+           var readmeText = String(data: readmeData, encoding: .utf8) {
+          if readmeText.hasPrefix("\u{FEFF}") { readmeText.removeFirst() }
+          plugin.readme = readmeText
+        }
+        if plugin.type == "model" {
+          plugin.modelArch = m["arch"] ?? "gpt2"
+          plugin.modelTau = m["tau"] ?? ""
+          plugin.modelRepickTau = m["repick_tau"] ?? ""
+          plugin.modelSizeBytes = Int64(files["model.gguf"]?.count ?? 0)
+          if let evalMap = m.maps["eval"] {
+            var parts = [String]()
+            if let d = evalMap["dataset"], !d.isEmpty { parts.append(d) }
+            if let e = evalMap["exact"], !e.isEmpty { parts.append("exact \(e)") }
+            if let s = evalMap["strict"], !s.isEmpty { parts.append("strict \(s)") }
+            plugin.modelEval = parts.joined(separator: " · ")
+          }
+        }
         plugin.problems = readErrors + check.errors
         if !isBuiltin, let old = byID[name], old.builtin {
           // 内置插件改不了类型：同 id 不同类型的用户插件不用。
@@ -856,10 +947,21 @@ enum NovaPlugins {
     return dir
   }
 
-  /// 校验一个插件（.novaplugin、.zip 或文件夹），通过后放进 user 目录。返回装好的插件和提示。
-  /// builtins：已有的内置插件（同 id 不同类型的不收）。
-  static func importPlugin(from source: URL, user: URL, builtins: [NovaPlugin], syllables: [String: String]?,
-                           base: () -> NovaBaseChars?, novaVersion: String) throws -> (NovaPlugin, [String]) {
+  struct StagedImport {
+    let id: String
+    let type: String
+    let name: String
+    let author: String
+    let license: String
+    let modelSizeBytes: Int64
+    let manifestText: String
+    let files: [String: Data]
+    let warnings: [String]
+  }
+
+  /// 解压并校验一个插件（.novaplugin、.zip 或文件夹），但不写入 user 目录。
+  static func stageImport(from source: URL, builtins: [NovaPlugin], syllables: [String: String]?,
+                          base: () -> NovaBaseChars?, novaVersion: String = NovaPluginCheck.novaVersion) throws -> StagedImport {
     let fm = FileManager.default
     let temp = fm.temporaryDirectory.appendingPathComponent("nova-plugin-\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -879,28 +981,53 @@ enum NovaPlugins {
                                 base: (NovaManifest.parse(text).0["type"] == "aux") ? base() : nil, novaVersion: novaVersion)
     var problems = readErrors + check.errors
     let id = check.manifest["id"] ?? ""
-    if let old = builtins.first(where: { $0.builtin && $0.id == id }), old.type != check.manifest["type"] {
+    let type = check.manifest["type"] ?? ""
+    if let old = builtins.first(where: { $0.builtin && $0.id == id }), old.type != type {
       problems.append("和内置的「\(old.name)」同 id，类型却不同")
     }
     if !problems.isEmpty { throw ImportError.invalid(problems) }
+    return StagedImport(
+      id: id,
+      type: type,
+      name: check.manifest["name"] ?? id,
+      author: check.manifest["author"] ?? "",
+      license: check.manifest["license"] ?? "",
+      modelSizeBytes: Int64(files["model.gguf"]?.count ?? 0),
+      manifestText: text,
+      files: files,
+      warnings: check.warnings
+    )
+  }
 
+  /// 将通过校验的 StagedImport 写入 user 目录。
+  static func commitImport(_ staged: StagedImport, to user: URL,
+                           novaVersion: String = NovaPluginCheck.novaVersion) throws -> (NovaPlugin, [String]) {
+    let fm = FileManager.default
     // 先写到同一目录下的临时文件夹，再换上去：中途失败不会留下半个插件。
     try fm.createDirectory(at: user, withIntermediateDirectories: true)
     let staging = user.appendingPathComponent(".importing-\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: staging, withIntermediateDirectories: true)
     do {
-      try Data(text.utf8).write(to: staging.appendingPathComponent("manifest.yaml"))
-      for (name, data) in files { try data.write(to: staging.appendingPathComponent(name)) }
-      let target = user.appendingPathComponent(id, isDirectory: true)
+      try Data(staged.manifestText.utf8).write(to: staging.appendingPathComponent("manifest.yaml"))
+      for (name, data) in staged.files { try data.write(to: staging.appendingPathComponent(name)) }
+      let target = user.appendingPathComponent(staged.id, isDirectory: true)
       if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
       try fm.moveItem(at: staging, to: target)
     } catch {
       try? fm.removeItem(at: staging)
       throw ImportError.failed("写入插件失败：\(error.localizedDescription)")
     }
-    let installed = scan(builtin: nil, user: user, novaVersion: novaVersion).first { $0.id == id }
-    guard let installed else { throw ImportError.failed("装好后读不出插件 \(id)") }
-    return (installed, check.warnings)
+    let installed = scan(builtin: nil, user: user, novaVersion: novaVersion).first { $0.id == staged.id }
+    guard let installed else { throw ImportError.failed("装好后读不出插件 \(staged.id)") }
+    return (installed, staged.warnings)
+  }
+
+  /// 校验一个插件（.novaplugin、.zip 或文件夹），通过后放进 user 目录。返回装好的插件和提示。
+  /// builtins：已有的内置插件（同 id 不同类型的不收）。
+  static func importPlugin(from source: URL, user: URL, builtins: [NovaPlugin], syllables: [String: String]?,
+                           base: () -> NovaBaseChars?, novaVersion: String = NovaPluginCheck.novaVersion) throws -> (NovaPlugin, [String]) {
+    let staged = try stageImport(from: source, builtins: builtins, syllables: syllables, base: base, novaVersion: novaVersion)
+    return try commitImport(staged, to: user, novaVersion: novaVersion)
   }
 
   static func delete(_ plugin: NovaPlugin) throws {
@@ -924,7 +1051,7 @@ enum NovaPlugins {
 
 /// 每个插件一个开关。关了的插件不出现在「输入方式」的选项里，文件照旧留着。
 /// 只记用户动过的（UserDefaults 的 NovaPluginsEnabled，id → 开/关）；没动过的：
-/// 内置插件按 defaultOn，导入的插件默认开（导入时也明确记成开）。
+/// 模型插件（type == "model"）默认关；其余内置插件按 defaultOn，导入的插件默认开（导入时也明确记成开）。
 /// 正在用的插件关不掉（NovaPluginStore 管），列表里也总会列出它。
 struct NovaPluginSwitches {
   static let key = "NovaPluginsEnabled"
@@ -941,8 +1068,10 @@ struct NovaPluginSwitches {
     return out
   }
 
-  func isEnabled(_ id: String, builtin: Bool) -> Bool {
-    choices[id] ?? (builtin ? Self.defaultOn.contains(id) : true)
+  func isEnabled(_ id: String, builtin: Bool, type: String = "") -> Bool {
+    if let choice = choices[id] { return choice }
+    if type == "model" { return false }
+    return builtin ? Self.defaultOn.contains(id) : true
   }
 
   func set(_ id: String, _ on: Bool) {

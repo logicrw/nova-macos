@@ -37,16 +37,21 @@ NEEDS = {
     "phrase": "phrases.tsv",
     "hook": "hook.lua",
     "algebra": "rules.tsv",
+    "model": "model.gguf",
 }
 # 插件只是数据：带这些扩展名的文件一律拒绝。
 FORBIDDEN = {".lua", ".py", ".pyc", ".sh", ".bash", ".zsh", ".command", ".js", ".mjs", ".rb", ".pl",
              ".so", ".dylib", ".dll", ".exe", ".bat", ".cmd", ".ps1", ".app", ".jar", ".scpt", ".bin"}
+# 只有模型插件可以带这些扩展名。
+MODEL_ONLY_EXTS = {".gguf", ".json"}
+# 可选 README.md 上限：256 KB。
+README_MAX_BYTES = 256 * 1024
 # 打包工具顺手带进来的，导入时忽略。
 IGNORED = {".DS_Store", "__MACOSX"}
 # 不能用作插件 id：全拼是 Nova 自己的输入方式。
 RESERVED_IDS = {"quanpin"}
 AUX_COVERAGE = 0.99
-NOVA_VERSION = "1.0.5.5"
+NOVA_VERSION = "1.0.6"
 
 
 class Manifest(dict):
@@ -544,6 +549,40 @@ def check_hook(data, errors):
             errors.append(f"hook.lua 禁止使用沙盒外全局符号：{label}")
 
 
+def is_unit_open_float(s):
+    if not isinstance(s, str) or not re.fullmatch(r"\d+\.\d+", s):
+        return False
+    whole, frac = s.split(".", 1)
+    return all(c == "0" for c in whole) and any(c in "123456789" for c in frac)
+
+
+def check_model(m, data, errors):
+    if len(data) == 0:
+        errors.append("model.gguf 为空")
+    elif len(data) < 4 or data[:4] != b"GGUF":
+        errors.append("model.gguf 不是有效的 GGUF 文件（文件头不是 GGUF）")
+    if "arch" in m:
+        arch = m["arch"] if isinstance(m["arch"], str) else ""
+        if arch not in ("gpt2", "llama"):
+            errors.append(f"arch 只能是 gpt2 或 llama，现在是 {arch}")
+    if "tokenizer" in m:
+        tok = m["tokenizer"] if isinstance(m["tokenizer"], str) else ""
+        listed = m.get("files")
+        if not tok or not FILE_RE.match(tok):
+            errors.append(f"tokenizer 应为插件内的文件名，现在是 {tok}")
+        elif not isinstance(listed, dict) or tok not in listed:
+            errors.append(f"tokenizer 指定的 {tok} 不在 manifest 的 files 里")
+    if "context" in m:
+        ctx = m["context"] if isinstance(m["context"], str) else ""
+        if not re.fullmatch(r"\d+", ctx) or not any(c in "123456789" for c in ctx):
+            errors.append(f"context 应为正整数，现在是 {ctx}")
+    for key in ("tau", "repick_tau"):
+        if key in m:
+            val = m[key] if isinstance(m[key], str) else ""
+            if not is_unit_open_float(val):
+                errors.append(f"{key} 应为 0 到 1 之间的小数，现在是 {val}")
+
+
 def check_files(files, m, errors):
     """files: {文件名: 字节}（不含 manifest.yaml）。"""
     listed = m.get("files")
@@ -552,12 +591,23 @@ def check_files(files, m, errors):
         return
     ptype = m.get("type")
     for name, data in files.items():
-        if Path(name).suffix.lower() in FORBIDDEN and not (ptype == "hook" and name == "hook.lua"):
+        ext = Path(name).suffix.lower()
+        if ext in FORBIDDEN and not (ptype == "hook" and name == "hook.lua"):
             errors.append(f"{name}：插件只能带数据，不能带脚本或可执行文件")
+        elif ext in MODEL_ONLY_EXTS and ptype != "model":
+            errors.append(f"{name}：只有模型插件可以带 {ext} 文件")
         elif name not in listed:
             errors.append(f"{name} 不在 manifest 的 files 里")
         elif not isinstance(listed[name], str) or listed[name].lower() != sha256(data):
             errors.append(f"{name} 的 SHA-256 和 manifest 不符")
+        if name == "README.md":
+            if len(data) > README_MAX_BYTES:
+                errors.append("README.md 太大（不能超过 256 KB）")
+            else:
+                try:
+                    data.decode("utf-8")
+                except UnicodeDecodeError:
+                    errors.append("README.md 不是 UTF-8")
     for name in listed:
         if name not in files:
             errors.append(f"manifest 的 files 里有 {name}，但插件里没有这个文件")
@@ -581,8 +631,6 @@ def check(files, manifest_text, syllables=None, base=None, folder_name=None):
     ptype = m.get("type")
     if ptype not in TYPES:
         errors.append(f"type 只能是 {' | '.join(TYPES)}")
-    elif ptype == "model":
-        errors.append("模型插件要等 Nova 1.0.6")
     if isinstance(m.get("min_nova"), str) and version_tuple(m["min_nova"]) > version_tuple(NOVA_VERSION):
         errors.append(f"要 Nova {m['min_nova']} 以上")
     for name in files:
@@ -610,6 +658,8 @@ def check(files, manifest_text, syllables=None, base=None, folder_name=None):
         check_hook(files[need], errors)
     elif ptype == "algebra":
         check_algebra(files[need], errors)
+    elif ptype == "model":
+        check_model(m, files[need], errors)
     return m, errors, warnings
 
 
