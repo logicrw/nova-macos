@@ -36,9 +36,34 @@ final class SquirrelInputController: IMKInputController {
   // 大写锁定开着时单按 Shift 关大写、切中文（设置里打开，NovaCapsShift.swift）。
   private var capsShiftTap = CapsShiftTap()
 
+  // 系统锁屏或认证密码窗：未启用 ABC 键盘时不能吞掉密码输入（nova-macos#43）。
+  // 不检查 IsSecureEventInputEnabled()，避免误伤终端的 Secure Keyboard Entry。
+  private static let systemAuthBundles: Set<String> = [
+    "com.apple.loginwindow",
+    "com.apple.SecurityAgent",
+    "com.apple.LocalAuthentication.UIAgent",
+  ]
+
+  func clearForLockScreen() {
+    leftShiftTime = nil
+    leftShiftUsed = false
+    capsShiftTap.reset()
+    clearChord()
+    if session != 0 && rimeAPI.find_session(session) {
+      rimeAPI.clear_composition(session)
+    }
+    preedit = ""
+    hidePalettes()
+  }
+
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
     guard let event = event else { return false }
+    let appID = (sender as? IMKTextInput)?.bundleIdentifier() ?? client?.bundleIdentifier() ?? ""
+    if NSApp.squirrelAppDelegate.isScreenLocked || Self.systemAuthBundles.contains(appID) {
+      clearForLockScreen()
+      return false
+    }
     let modifiers = event.modifierFlags
     let changes = lastModifiers.symmetricDifference(modifiers)
 
@@ -368,8 +393,12 @@ final class SquirrelInputController: IMKInputController {
   }
 
   // 连击输入开着时 Shift 也参与组合键，不在这里接管。
+  // 用户把 ascii_composer/switch_key/Shift_L 改成 noop/clear/commit_text 时同样不接管（nova-macos#38），
+  // 只有未配置或设为 commit_code/inline_ascii 时才需要在这里代提交 nova_qp_raw。
   private var canCommitRawOnLeftShift: Bool {
-    isQuanpinComposing && !rimeAPI.get_option(session, "_chord_typing")
+    guard isQuanpinComposing && !rimeAPI.get_option(session, "_chord_typing") else { return false }
+    let action = NSApp.squirrelAppDelegate.leftShiftSwitchKey
+    return action == nil || action == "commit_code" || action == "inline_ascii"
   }
 
   // 菜单栏的 Nova 菜单：输入方式（单选）、设置、使用说明、使用引导、双拼键位图（用双拼时）、重新加载设置。
@@ -608,7 +637,14 @@ private extension SquirrelInputController {
     var ctx = RimeContext_stdbool.rimeStructInit()
     if rimeAPI.get_context(session, &ctx) {
       // update preedit text
-      let preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
+      var preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
+      // 全拼/别家双拼无候选时 nova_raw_preedit 不会运行；内嵌模式下避免把内部自然码漏进应用输入框（nova-macos#21）。
+      if inlinePreedit && ctx.menu.num_candidates == 0,
+         let raw = rimeProperty("nova_qp_raw"), !raw.isEmpty,
+         let input = rimeAPI.get_input(session).map({ String(cString: $0) }),
+         preedit.replacingOccurrences(of: " ", with: "") == input {
+        preedit = raw
+      }
 
       let start = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_start)), within: preedit) ?? preedit.startIndex
       let end = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_end)), within: preedit) ?? preedit.startIndex

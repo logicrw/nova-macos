@@ -402,9 +402,12 @@ local function build_tree(groups, words, chosen, focus)
     for i, b in ipairs(groups) do
         local pin = chosen[b.first]
         local locked = pin and pin.code == b.code and pin.text == words[i]
+        local single_alts = #groups == 1 and focus == 0 and not b.literal and not locked and #b.choices > 1
         local flags = locked and "1" or "0"
         if i == focus then
             flags = flags .. "f"
+        elseif single_alts then
+            flags = flags .. "o"
         elseif not locked and b.choices[1].fix then
             flags = flags .. "u"
         end
@@ -413,6 +416,17 @@ local function build_tree(groups, words, chosen, focus)
         if i == focus and not b.literal then
             for j = 1, math.min(9, #b.choices) do
                 fields[#fields + 1] = table.concat({ b.choices[j].text, "", b.last, b.first }, SEP)
+            end
+        elseif single_alts then
+            -- 单块重码留在词块树里以概览备选（o）展示，数字键 1..9 直接选对应备选上屏，
+            -- 避免在普通候选列表和词块树两种面板形态间来回跳动（nova-windows#23）。
+            local added = 0
+            for j = 1, #b.choices do
+                if b.choices[j].text ~= words[i] then
+                    added = added + 1
+                    fields[#fields + 1] = table.concat({ b.choices[j].text, "", b.last, b.first }, SEP)
+                    if added >= 6 then break end
+                end
             end
         end
         lines[i] = table.concat(fields, "\t")
@@ -488,6 +502,27 @@ function M.keys(key, env)
     if not mixed and not is_alpha_or_delim(st, raw) then return 2 end
 
     local focus = get_focus(ctx)
+    -- 单块重码概览备选（o）：数字键 1..9 直接选对应备选上屏并记住偏好（nova-windows#23）。
+    -- 若用户已按 = 打开普通候选列表，交给默认 selector 选列表项。
+    if focus == 0 and k >= 49 and k <= 57 and ctx:get_property("nova_list") ~= ctx.input then
+        local groups = blocks(st, raw)
+        if groups and #groups == 1 and not groups[1].literal and #groups[1].choices > 1 then
+            local b = groups[1]
+            local selected = b.choices[k - 48 + 1]
+            if selected then
+                local id_key = b.code .. "\t" .. selected.text
+                st.learned[id_key] = (st.learned[id_key] or 0) + 1
+                st.option_cache[b.code] = nil
+                st.option_cache[b.code .. st.delim] = nil
+                st.repairs = {}
+                st.repair_count = 0
+                save_choices(st.id, st.learned)
+                env.engine:commit_text(selected.text)
+                ctx:clear()
+            end
+            return 1
+        end
+    end
     if k == 0xff09 or k == 0xfe20 or focus > 0 then
         local groups = blocks(st, raw)
         if not groups or #groups == 0 then return 2 end
@@ -568,20 +603,6 @@ function M.func(input, seg, env)
     local chosen = pins(ctx)
     local focus = get_focus(ctx)
 
-    -- 单个非字面块且有重码、无焦点无固定：走普通列表，数字键直接选词上屏。
-    local single = groups[1]
-    if #groups == 1 and not single.literal and #single.choices > 1 and focus == 0 and not chosen[single.first] then
-        ctx:set_property("nova_tree", "")
-        ctx:set_property("nova_tree_input", "")
-        ctx:set_property("nova_table_words", "")
-        for _, opt in ipairs(single.choices) do
-            local c = Candidate("nova_table_single", seg._start, seg._end, opt.text, opt.fix and ("纠 " .. opt.fix) or "")
-            c.preedit = input
-            yield(c)
-        end
-        return
-    end
-
     local current, previous, same = {}, env.previous or {}, true
     if env.previous_id ~= st.id then previous, same = {}, false end
     local paths = { { text = "", last = "", words = {}, score = 0, order = 0 } }
@@ -613,18 +634,24 @@ function M.func(input, seg, env)
     end
 
     -- 供 nova_lm_filter 重排后按块更新树：每条候选一行，Tab 分隔各块文字。
-    local word_lines = {}
-    local limit = math.min(5, #paths)
-    for i = 1, limit do
-        word_lines[i] = table.concat(paths[i].words, "\t")
+    -- 单块时不交给 LM 重排，保持概览备选编号与 b.choices 一致。
+    local limit = math.min(#groups == 1 and 9 or 5, #paths)
+    if #groups > 1 then
+        local word_lines = {}
+        for i = 1, limit do
+            word_lines[i] = table.concat(paths[i].words, "\t")
+        end
+        ctx:set_property("nova_table_words", table.concat(word_lines, "\n"))
+    else
+        ctx:set_property("nova_table_words", "")
     end
-    ctx:set_property("nova_table_words", table.concat(word_lines, "\n"))
 
     local _, markers = input:gsub("`", "")
+    local cand_type = #groups == 1 and "nova_table_single" or "nova_table"
     for i = 1, limit do
         local path = paths[i]
         local hint = markers % 2 == 1 and "英文 · 再按 ` 返回" or (path.fixed and ("纠 " .. path.fixed) or "")
-        local c = Candidate("nova_table", seg._start, seg._end, path.text, hint)
+        local c = Candidate(cand_type, seg._start, seg._end, path.text, hint)
         c.preedit = input
         yield(c)
     end

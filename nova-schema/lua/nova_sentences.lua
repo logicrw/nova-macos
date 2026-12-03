@@ -17,11 +17,14 @@ local CACHE_LIMIT = 2000
 local WILDCARD = "V"
 
 -- 模糊音的备选由 nova_quanpin 写在 nova_qp_alt：`码:变体,罚分|变体,罚分;...`。
--- 罚分和 log(quality) 同一量纲；同码变体的码长和主码相同，替换后位置不用换算。
+-- variant.cost 默认 2.5 代表一条规则；换算成作用在词频项 exp(weight) 上的衰减（FUZZY_PROB_SCALE = 0.4，
+-- 即一条规则 1.0 nat，exp(-1) ≈ 0.368），避免直接从 log(quality) 减去 2.5 压过 quality_len/length 底数
+-- 导致所有模糊词排在最生僻的精确词之后（nova-windows#20、nova-macos#11）。
 local FUZZY_COST = 2.5
+local FUZZY_PROB_SCALE = 0.4
 local FUZZY_WORDS_PER_SPAN = 4
 local MAX_FUZZY_VARIANTS = 4   -- 含基础键
-local MAX_FUZZY_SYLLABLES = 3  -- 更长的 span 不展开变体，控制每键查询量
+local MAX_FUZZY_SYLLABLES = 3  -- 更长的词段不展开变体，控制每键查询量
 local PARTIAL_OVERVIEW_ALTS = 4  -- 末尾没打完的块先显示几个备选
 
 -- 这段编码里有没有辅助码。简拼音节里的通配符是大写字母，但不是辅助码。
@@ -182,9 +185,9 @@ local function span_has_alt(env, tokens, first, last)
     return false
 end
 
--- 只有会真正生成变体的短段才绕开首选整句。
+-- 只要段内包含可展开模糊音/补全的音节就走词频 beam（单次词段查询在 words_from 里限 MAX_FUZZY_SYLLABLES）。
 local function fuzzy_readable(env, tokens, first, last)
-    return last - first + 1 <= MAX_FUZZY_SYLLABLES and span_has_alt(env, tokens, first, last)
+    return span_has_alt(env, tokens, first, last)
 end
 
 -- 同一段码在不同输入状态（待定猜测 vs 完整音节）下备选不同，缓存键要带上备选签名。
@@ -275,6 +278,18 @@ local function quality_now(raw, word, length)
     return raw.length and word[3] or word[3] + word[5] / length
 end
 
+-- 模糊/补全变体的折后 quality：只对词频项 exp(weight) 乘 exp(-cost * FUZZY_PROB_SCALE)，
+-- 保留 librime 的长度底数 quality_len / length，让高频模糊词（真的、意思、思考、神经、则）能正常参与排序。
+local function fuzzy_quality(raw, word, length, cost)
+    local q = quality_now(raw, word, length)
+    local factor = math.exp(-cost * FUZZY_PROB_SCALE)
+    local base = (word[5] or word[2]) / length
+    if q > base then
+        return base + (q - base) * factor
+    end
+    return q * factor
+end
+
 -- 从 tokens[first] 开始的所有词，返回 { [音节数] = { {text, score}, ... } }。
 -- 缓存按输入串共用，所以这里不能存绝对位置。
 local function words_from(env, tokens, first)
@@ -308,35 +323,52 @@ local function words_from(env, tokens, first)
             end
         end
     end
-    -- 模糊/补全变体排在精确音之后，同文字去重、每个音节数最多留 FUZZY_WORDS_PER_SPAN 个。
-    local variants = span_variants(env, tokens, first, last)
+    -- 模糊/补全变体按 MAX_FUZZY_SYLLABLES 截断查询窗口，避免长句（4+ 音节）前面完全不查模糊变体。
+    local fuzzy_last = math.min(last, first + MAX_FUZZY_SYLLABLES - 1)
+    local variants = span_variants(env, tokens, first, fuzzy_last)
     if variants then
-        local fuzzy = {}
+        local fuzzy, dirty = {}, {}
         for vi = 2, #variants do
             local variant = variants[vi]
             local vraw = raw_words(env, variant.key)
             for _, word in ipairs(vraw.list) do
                 local count = ends[word[2]]
                 if count and not word[6] then
-                    local quality = quality_now(vraw, word, length)
-                    if quality > 0 then
-                        local out = by_end[count]
-                        if not out then out = {}; by_end[count] = out; seen[count] = {}; exact[count] = {} end
-                        if not exact[count][word[1]] then
-                            local item = seen[count][word[1]]
-                            local score = math.log(quality) - variant.cost
-                            if item then
-                                if score > item[2] then item[2] = score end
-                            elseif (fuzzy[count] or 0) < FUZZY_WORDS_PER_SPAN then
-                                local added = { word[1], score }
-                                seen[count][word[1]] = added
-                                out[#out + 1] = added
-                                fuzzy[count] = (fuzzy[count] or 0) + 1
+                    local vprefix = variant.key:sub(1, word[2])
+                    -- 只收这段前缀确实发生模糊替换的词：vesidv 的前 1 音节仍是精确 ve，
+                    -- 若不跳过会把 ve 第 7..10 名生僻字算进 fuzzy[1]，挤掉真正模糊的 ze（「则」）。
+                    if vprefix ~= key:sub(1, word[2]) then
+                        local quality = fuzzy_quality(vraw, word, length, variant.cost)
+                        if quality > 0 then
+                            local out = by_end[count]
+                            if not out then out = {}; by_end[count] = out; seen[count] = {}; exact[count] = {} end
+                            if not exact[count][word[1]] then
+                                local item = seen[count][word[1]]
+                                local score = math.log(quality)
+                                if item then
+                                    if score > item[2] then item[2] = score; dirty[count] = true end
+                                elseif (fuzzy[count] or 0) < FUZZY_WORDS_PER_SPAN then
+                                    local added = { word[1], score }
+                                    seen[count][word[1]] = added
+                                    out[#out + 1] = added
+                                    fuzzy[count] = (fuzzy[count] or 0) + 1
+                                    dirty[count] = true
+                                end
                             end
                         end
                     end
                 end
             end
+        end
+        -- 混入模糊词的桶按折后分数重排（同分保留原序），让高频模糊词既进整句候选也进首页备选。
+        for count in pairs(dirty) do
+            local out = by_end[count]
+            for idx, item in ipairs(out) do item[3] = idx end
+            table.sort(out, function(a, b)
+                if a[2] ~= b[2] then return a[2] > b[2] end
+                return a[3] < b[3]
+            end)
+            for _, item in ipairs(out) do item[3] = nil end
         end
     end
     -- 词库插件（type: dict）：合并用户启用的专业/自定义词库，按音节段参与整句解码。
@@ -555,7 +587,7 @@ local function span_weights(env, key, want)
             for _, word in ipairs(vraw.list) do
                 if word[4] > 100 then break end
                 if word[2] == #variant.key and utf8.len(word[1]) == want and not top[word[1]] then
-                    local quality = quality_now(vraw, word, length) * math.exp(-variant.cost)
+                    local quality = fuzzy_quality(vraw, word, length, variant.cost)
                     if quality > 0 and fuzzy < FUZZY_WORDS_PER_SPAN then
                         top[word[1]] = quality
                         fuzzy = fuzzy + 1

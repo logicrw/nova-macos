@@ -943,7 +943,64 @@ class NovaLmFilter : public rime::Filter {
   // Outside such a word every typed character also gets reading_weight * ln P(code | character),
   // the share of that reading among the character's single-character weights: the decoder's side
   // of the score, which GPT-2 alone does not see. Characters with one reading get 0.
-  float score(Model &m, const u32string &s, const u32string *words = nullptr, const vector<string> *keys = nullptr) {
+  using AltMap = std::unordered_map<string, vector<std::pair<string, float>>>;
+  static constexpr float kFuzzyBeamScale = 0.4f;  // cost=2.5 (one fuzzy rule) -> 1.0 nat
+
+  // Parses `nova_qp_alt` (`code:alt,cost|...;...`) into 2-letter code -> [(alt_code, penalty_nats)].
+  static AltMap parse_qp_alt(const string &prop) {
+    AltMap out;
+    if (prop.empty()) return out;
+    for (const auto &entry : split(prop, ';')) {
+      size_t colon = entry.find(':');
+      if (colon != 2) continue;
+      string code = entry.substr(0, 2);
+      vector<std::pair<string, float>> items;
+      for (const auto &item : split(entry.substr(colon + 1), '|')) {
+        size_t comma = item.find(',');
+        string alt = comma == string::npos ? item : item.substr(0, comma);
+        if (alt.size() != 2 || alt == code) continue;
+        float cost = comma == string::npos ? 2.5f : strtof(item.c_str() + comma + 1, nullptr);
+        if (cost <= 0.f) cost = 2.5f;
+        items.emplace_back(std::move(alt), cost * kFuzzyBeamScale);
+      }
+      if (!items.empty()) out.emplace(std::move(code), std::move(items));
+    }
+    return out;
+  }
+
+  static bool allowed_has(const Model &m, const string &code, char32_t c) {
+    auto it = m.allowed.find(code);
+    if (it == m.allowed.end()) return false;
+    for (const auto &p : it->second)
+      if (p.second == c) return true;
+    return false;
+  }
+
+  // Resolves the reading code (exact or lowest-cost fuzzy alt) for character `c` at typed `code`.
+  static const string &resolve_reading(const Model &m, const string &code, char32_t c, const AltMap *alts,
+                                       float *fuzzy_pen) {
+    *fuzzy_pen = 0.f;
+    if (!alts || alts->empty() || allowed_has(m, code, c)) return code;
+    auto it = alts->find(code);
+    if (it == alts->end()) return code;
+    const string *best = nullptr;
+    float best_pen = INFINITY;
+    for (const auto &[alt_code, pen] : it->second) {
+      if (pen < best_pen && allowed_has(m, alt_code, c)) {
+        best = &alt_code;
+        best_pen = pen;
+      }
+    }
+    if (best) {
+      *fuzzy_pen = best_pen;
+      return *best;
+    }
+    return code;
+  }
+
+  float score(Model &m, const u32string &s, const u32string *words = nullptr, const vector<string> *keys = nullptr,
+              const AltMap *alts = nullptr) {
+    static const string kEmpty;
     float total = 0;
     if (m.general) {
       if (m.lm.is_hybrid()) {
@@ -963,8 +1020,11 @@ class NovaLmFilter : public rime::Filter {
         bool in_word = words && k < words->size() && (*words)[k] == s[k];
         bool typed = keys && k < keys->size() && !in_word && (*keys)[k].size() == 2;
         if (typed) {
-          total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
-          if (m.is_rare((*keys)[k], s[k])) total -= 8.f;
+          float fpen = 0.f;
+          const string &rcode = resolve_reading(m, (*keys)[k], s[k], alts, &fpen);
+          total -= fpen;
+          total += reading_w_ * m.reading_lp(rcode, s[k]);
+          if (m.is_rare(rcode, s[k])) total -= 8.f;
         }
       }
       return total;
@@ -980,9 +1040,11 @@ class NovaLmFilter : public rime::Filter {
         bool in_word = words && k < words->size() && (*words)[k] == s[k];
         bool typed = han && keys && k < keys->size() && !in_word && (*keys)[k].size() == 2;
         bool unseen = han && p.token == m.unk && !in_word;
-        bool rare = typed && m.is_rare((*keys)[k], s[k]);
+        float fpen = 0.f;
+        const string &rcode = typed ? resolve_reading(m, (*keys)[k], s[k], alts, &fpen) : kEmpty;
+        bool rare = typed && m.is_rare(rcode, s[k]);
         total += unseen || rare ? std::min(lp, kUnseen) : lp;
-        if (typed) total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
+        if (typed) total += reading_w_ * m.reading_lp(rcode, s[k]) - fpen;
         parent = token_prefixes_.child(parent, p.token);
       }
       return total;
@@ -993,9 +1055,11 @@ class NovaLmFilter : public rime::Filter {
       bool in_word = words && k < words->size() && (*words)[k] == s[k];
       bool unseen = tok == m.unk && is_han(s[k]) && !in_word;
       bool typed = keys && k < keys->size() && !in_word && (*keys)[k].size() == 2;  // not chosen by the user
-      bool rare = typed && m.is_rare((*keys)[k], s[k]);
+      float fpen = 0.f;
+      const string &rcode = typed ? resolve_reading(m, (*keys)[k], s[k], alts, &fpen) : kEmpty;
+      bool rare = typed && m.is_rare(rcode, s[k]);
       total += unseen || rare ? std::min(lp, kUnseen) : lp;
-      if (typed) total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
+      if (typed) total += reading_w_ * m.reading_lp(rcode, s[k]) - fpen;
     }
     return total;
   }
@@ -1074,8 +1138,21 @@ class NovaLmFilter : public rime::Filter {
   }
 
   // Code-constrained beam from the longest still-valid step to the end. Steps whose code (or
-  // chosen character) has not changed since the last key are reused.
-  bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed) {
+  // chosen character and fuzzy alt signature) has not changed since the last key are reused.
+  static string beam_step_key(const string &key, const AltMap &alts) {
+    if (key.size() != 2 || alts.empty()) return key;
+    auto it = alts.find(key);
+    if (it == alts.end()) return key;
+    string out = key;
+    for (const auto &[alt_code, pen] : it->second) {
+      out += '|';
+      out += alt_code;
+    }
+    return out;
+  }
+
+  bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed,
+                const AltMap &alts) {
     if (m.general) {
       beams_.assign(1, {{U"", 0.f}});
       beam_keys_.clear();
@@ -1090,8 +1167,12 @@ class NovaLmFilter : public rime::Filter {
       beam_keys_.clear();
       return true;
     }
+    vector<string> step_keys;
+    step_keys.reserve(keys.size());
+    for (const auto &k : keys) step_keys.push_back(beam_step_key(k, alts));
     size_t step = 0;
-    while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
+    while (step < step_keys.size() && step < beam_keys_.size() && step_keys[step] == beam_keys_[step] &&
+           step + 1 < beams_.size())
       step++;
     beams_.resize(step + 1);
     beam_keys_.resize(step);
@@ -1100,34 +1181,63 @@ class NovaLmFilter : public rime::Filter {
       for (const auto &b : beams_[step])
         if (node(m, b.text) < 0) return false;
       m.lm.flush();
-      vector<std::pair<int, char32_t>> one;
-      const vector<std::pair<int, char32_t>> *options = &one;
+      struct StepOpt {
+        int tok;
+        char32_t c;
+        const string *code;
+        float pen;
+      };
+      vector<StepOpt> options;
       if (fixed[step].second) {
-        one.push_back(fixed[step]);
+        options.push_back({fixed[step].first, fixed[step].second, &keys[step], 0.f});
       } else {
-        auto it = m.allowed.find(keys[step].substr(0, 2));
-        if (it == m.allowed.end()) {
+        string code2 = keys[step].substr(0, 2);
+        auto it = m.allowed.find(code2);
+        if (it != m.allowed.end()) {
+          options.reserve(it->second.size());
+          for (const auto &[tok, c] : it->second) options.push_back({tok, c, &keys[step], 0.f});
+        }
+        auto ait = keys[step].size() == 2 ? alts.find(keys[step]) : alts.end();
+        if (ait != alts.end()) {
+          std::unordered_map<char32_t, size_t> seen;
+          seen.reserve(options.size() * 2 + 16);
+          for (size_t idx = 0; idx < options.size(); idx++) seen.emplace(options[idx].c, idx);
+          for (const auto &[alt_code, pen] : ait->second) {
+            auto a_allowed = m.allowed.find(alt_code);
+            if (a_allowed == m.allowed.end()) continue;
+            for (const auto &[tok, c] : a_allowed->second) {
+              auto sit = seen.find(c);
+              if (sit == seen.end()) {
+                seen.emplace(c, options.size());
+                options.push_back({tok, c, &alt_code, pen});
+              } else if (pen < options[sit->second].pen) {
+                options[sit->second].code = &alt_code;
+                options[sit->second].pen = pen;
+              }
+            }
+          }
+        }
+        if (options.empty()) {
           beams_.resize(step + 1);  // no character has this code: the beam stops here
           return true;
         }
-        options = &it->second;
       }
       vector<Beam> next;
       for (const auto &b : beams_[step]) {
         int parent = node(m, b.text);
-        for (const auto &[tok, c] : *options) {
-          float s = b.score + m.lm.logp(parent, tok);
-          if (!fixed[step].second) s += reading_w_ * m.reading_lp(keys[step], c);
+        for (const auto &opt : options) {
+          float s = b.score + m.lm.logp(parent, opt.tok) - opt.pen;
+          if (!fixed[step].second) s += reading_w_ * m.reading_lp(*opt.code, opt.c);
           if ((int)next.size() == beam_ && s <= next.back().score) continue;
           u32string text = b.text;
-          text.push_back(c);
+          text.push_back(opt.c);
           auto at = std::upper_bound(next.begin(), next.end(), s, [](float v, const Beam &x) { return v > x.score; });
           next.insert(at, {std::move(text), s});
           if ((int)next.size() > beam_) next.pop_back();
         }
       }
       beams_.push_back(std::move(next));
-      beam_keys_.push_back(keys[step]);
+      beam_keys_.push_back(step_keys[step]);
     }
     return true;
   }
@@ -1544,11 +1654,13 @@ class NovaLmFilter : public rime::Filter {
       if (std::find(sentences.begin(), sentences.end(), carry) == sentences.end()) sentences.push_back(carry);
     }
 
+    const AltMap alts = engine_->context() ? parse_qp_alt(engine_->context()->get_property("nova_qp_alt")) : AltMap();
     for (int attempt = 0;; attempt++) {
       size_t step = 0;
-      while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
+      while (step < keys.size() && step < beam_keys_.size() && beam_step_key(keys[step], alts) == beam_keys_[step] &&
+             step + 1 < beams_.size())
         step++;
-      bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) && run_beam(m, keys, fixed);
+      bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) && run_beam(m, keys, fixed, alts);
       if (ok) break;
       if (attempt || m.lm.is_hybrid()) return false;
       m.lm.truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
@@ -1565,7 +1677,7 @@ class NovaLmFilter : public rime::Filter {
     u32string words(top.size(), U'\0');  // see score()
     for (const auto &blk : blocks)
       if (blk.b - blk.a > 1) words.replace(blk.a, blk.b - blk.a, top, blk.a, blk.b - blk.a);
-    for (const auto &s : sentences) scored.emplace(s, score(m, s, &words, &keys));
+    for (const auto &s : sentences) scored.emplace(s, score(m, s, &words, &keys, &alts));
     if (beams_.size() == top.size() + 1)
       for (const auto &b : beams_.back()) scored.emplace(b.text, b.score);
     float best = -INFINITY;
