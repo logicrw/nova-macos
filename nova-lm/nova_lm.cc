@@ -1754,8 +1754,15 @@ class NovaLmFilter : public rime::Filter {
       if (blk.de) retext(blk, top.substr(blk.a, blk.b - blk.a));
       double alt_mass = assess(blk);
       u32string cur = top.substr(blk.a, blk.b - blk.a);
-      if (can_repick && !blk.aux && !blk.abbr && !blk.user && !blk.focus && (!blk.frozen || repick_frozen_) && blk.alt.size() == cur.size() &&
-          blk.conf < repick_tau_ && alt_mass > blk.conf) {
+      // Guard unfinished sentence tails: when the trailing multi-char block is a real lexicon word
+      // (e.g. 归档 after 把, before 按钮 is typed), do not overwrite it with an out-of-lexicon scatter
+      // of characters (e.g. 鬼当) while right context has not yet been typed. Once right context arrives
+      // it is no longer the tail and repicks normally (e.g. 把鬼当人看).
+      const bool is_tail = (&blk == &blocks.back() && typo_lines.empty());
+      const bool tail_real_word_guard = is_tail && cur.size() >= 2 && !m.lexicon.empty() &&
+                                        m.lexicon.count(cur) > 0 && m.lexicon.count(blk.alt) == 0;
+      if (can_repick && !blk.aux && !blk.abbr && !blk.user && !blk.focus && (!blk.frozen || repick_frozen_) &&
+          !tail_real_word_guard && blk.alt.size() == cur.size() && blk.conf < repick_tau_ && alt_mass > blk.conf) {
         top.replace(blk.a, cur.size(), blk.alt);
         retext(blk, blk.alt);
         blk.alt = cur;

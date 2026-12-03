@@ -91,8 +91,8 @@ enum NovaOptions {
 
   static var overviewMode: String {
     get {
-      let saved = UserDefaults.standard.string(forKey: overviewModeKey) ?? ""
-      return overviewModes.contains { $0.id == saved } ? saved : "auto"
+      // 备选展开策略已迁至插件市场（idle-reveal / last-word-alts），核心固定下发 auto，防止旧版残留幽灵配置。
+      return "auto"
     }
     set {
       UserDefaults.standard.set(newValue, forKey: overviewModeKey)
@@ -100,10 +100,14 @@ enum NovaOptions {
     }
   }
 
+  // 仍保留在本体设置界面的核心开关；已迁入插件市场的旧开关（sp_abbrev、last_alts、quanpin_partial、fuzzy_*）
+  // 统一固定下发 false，避免 1.0.5.5 升级用户残留界面无法关闭的幽灵开关。
+  private static let coreToggles: Set<String> = ["full_shape", "ascii_punct", "english"]
   // 没设过时默认开的开关。其余没设过就是关。
   private static let defaultOn: Set<String> = ["english"]
 
   static func toggle(_ id: String) -> Bool {
+    guard coreToggles.contains(id) else { return false }
     let key = "NovaOption.\(id)"
     guard UserDefaults.standard.object(forKey: key) != nil else { return defaultOn.contains(id) }
     return UserDefaults.standard.bool(forKey: key)
