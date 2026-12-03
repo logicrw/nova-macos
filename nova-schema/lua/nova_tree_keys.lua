@@ -852,7 +852,7 @@ local function func(key, env)
     if code == DELETE and (key:ctrl() or key:shift()) then
         local tree = ctx:get_property("nova_tree") or ""
         local seg = ctx.composition:back()
-        if tree == "" or seg.selected_index > 0 or seg.menu:prepare(1) == 0 or list_open(ctx) then return 2 end
+        if tree == "" or not seg or seg.selected_index > 0 or not seg.menu or seg.menu:prepare(1) == 0 or list_open(ctx) then return 2 end
         local blocks, focus = parse_tree(tree)
         delete_word(env, seg, blocks, focus)
         return 1
@@ -867,7 +867,7 @@ local function func(key, env)
         and not ctx:get_option("ascii_mode") then
         local seg = ctx.composition:back()
         local raw = ctx:get_property("nova_qp_raw") or ""
-        local empty = seg and seg.menu:prepare(1) == 0
+        local empty = seg and (not seg.menu or seg.menu:prepare(1) == 0)
         if seg and seg.selected_index == 0 and not list_open(ctx) and raw ~= "" and raw ~= ctx.input
             and (code == RETURN or empty) then
             env.engine:commit_text(raw)
