@@ -1,0 +1,132 @@
+{
+  "schema_version": 2,
+  "nova_version": "1.0.6",
+  "common_manifest_keys": [
+    "id",
+    "type",
+    "name",
+    "version",
+    "author",
+    "license",
+    "files",
+    "description",
+    "homepage",
+    "source",
+    "min_nova",
+    "api_version",
+    "settings"
+  ],
+  "allowed_capabilities": [
+    "clear_composition",
+    "override_empty_tree"
+  ],
+  "allowed_hook_points": [
+    "key",
+    "translate",
+    "filter",
+    "commit",
+    "idle",
+    "on_key",
+    "on_translate",
+    "on_filter",
+    "on_commit",
+    "on_idle"
+  ],
+  "theme_fields": {
+    "top": ["version", "name", "author", "appearance", "font", "shape", "colors"],
+    "font": ["face", "mono", "size"],
+    "shape": [
+      "card_radius",
+      "chip_radius",
+      "edge",
+      "chip_padding",
+      "column_gap",
+      "row_height",
+      "chip_height"
+    ],
+    "colors": [
+      "blue",
+      "purple",
+      "orange",
+      "green",
+      "chip_text",
+      "focus",
+      "focus_text",
+      "alt_fill",
+      "alt_hover",
+      "card",
+      "text",
+      "dim",
+      "share",
+      "branch"
+    ]
+  },
+  "types": {
+    "shuangpin": {
+      "required_file": "keys.tsv",
+      "extra_manifest_keys": ["semicolon", "keymap", "unreachable"],
+      "context_property": "nova_layout_dir"
+    },
+    "aux": {
+      "required_file": "codes.tsv",
+      "extra_manifest_keys": ["label"],
+      "context_property": null
+    },
+    "table": {
+      "required_file": "table.tsv",
+      "extra_manifest_keys": ["max_code_len", "alphabet", "delimiter"],
+      "context_property": "nova_layout_dir"
+    },
+    "dict": {
+      "required_file": "words.tsv",
+      "extra_manifest_keys": ["lang"],
+      "context_property": "nova_dicts"
+    },
+    "theme": {
+      "required_file": "theme.yaml",
+      "extra_manifest_keys": ["appearance"],
+      "context_property": null
+    },
+    "keymap": {
+      "required_file": "keys.yaml",
+      "extra_manifest_keys": ["bindings"],
+      "context_property": "nova_keymap_dirs"
+    },
+    "phrase": {
+      "required_file": "phrases.tsv",
+      "extra_manifest_keys": [],
+      "context_property": "nova_phrases_dirs"
+    },
+    "hook": {
+      "required_file": "hook.lua",
+      "extra_manifest_keys": ["priority", "hook_point", "capabilities"],
+      "context_property": "nova_hooks"
+    },
+    "algebra": {
+      "required_file": "rules.tsv",
+      "extra_manifest_keys": ["mode"],
+      "context_property": "nova_algebra_dirs"
+    },
+    "model": {
+      "required_file": "model.gguf",
+      "extra_manifest_keys": [
+        "arch",
+        "role",
+        "tokenizer",
+        "context",
+        "tau",
+        "repick_tau",
+        "reranker_weight",
+        "eval",
+        "charmap",
+        "rare"
+      ],
+      "context_property": "nova_lm_model"
+    },
+    "punct": {
+      "required_file": "symbols.yaml",
+      "extra_manifest_keys": [],
+      "context_property": "nova_punct_dirs"
+    }
+  }
+}

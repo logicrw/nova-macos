@@ -25,11 +25,11 @@ from pathlib import Path
 
 ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-TYPES = ("shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model")
+TYPES = ("shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct")
 REQUIRED = ("id", "type", "name", "version", "author", "license", "files")
 NEEDS = {
     "shuangpin": "keys.tsv",
-    "aux": "aux.tsv",
+    "aux": "codes.tsv",
     "table": "table.tsv",
     "dict": "words.tsv",
     "theme": "theme.yaml",
@@ -38,7 +38,77 @@ NEEDS = {
     "hook": "hook.lua",
     "algebra": "rules.tsv",
     "model": "model.gguf",
+    "punct": "symbols.yaml",
 }
+COMMON_MANIFEST_KEYS = {
+    "id", "type", "name", "version", "author", "license", "files",
+    "description", "homepage", "source", "min_nova", "api_version", "settings",
+}
+TYPE_MANIFEST_KEYS = {
+    "shuangpin": {"semicolon", "keymap", "unreachable"},
+    "aux": {"label"},
+    "table": {"max_code_len", "alphabet", "delimiter"},
+    "dict": {"lang"},
+    "theme": {"appearance"},
+    "keymap": {"bindings"},
+    "phrase": set(),
+    "hook": {"priority", "hook_point", "capabilities"},
+    "algebra": {"mode"},
+    "model": {"arch", "role", "tokenizer", "context", "tau", "repick_tau", "reranker_weight", "eval", "charmap", "rare"},
+    "punct": set(),
+}
+ALLOWED_CAPABILITIES = {"clear_composition", "override_empty_tree"}
+ALLOWED_HOOK_POINTS = {
+    "key", "translate", "filter", "commit", "idle",
+    "on_key", "on_translate", "on_filter", "on_commit", "on_idle",
+}
+THEME_TOP_KEYS = {"version", "name", "author", "appearance", "font", "shape", "colors"}
+THEME_SECTION_KEYS = {
+    "font": {"face", "mono", "size"},
+    "shape": {"card_radius", "chip_radius", "edge", "chip_padding", "column_gap", "row_height", "chip_height"},
+    "colors": {
+        "blue", "purple", "orange", "green", "chip_text", "focus", "focus_text",
+        "alt_fill", "alt_hover", "card", "text", "dim", "share", "branch",
+    },
+}
+KEYMAP_NO_MOD_KEYS = {
+    "left", "right", "up", "down",
+    "home", "end",
+    "page_up", "pageup", "pgup", "page_down", "pagedown", "pgdn",
+    "delete", "del",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+}
+KEYMAP_MOD_REQUIRED_KEYS = {
+    "tab", "iso_left_tab", "return", "enter", "backspace", "escape", "esc", "space",
+    "comma", "period",
+    "bracketleft", "bracket_left", "bracketright", "bracket_right",
+    "semicolon", "minus", "equal", "slash", "backslash",
+}
+KEYMAP_ACTIONS = {
+    "letter", "syllable", "focus", "resize",
+    "toggle_ascii", "toggle_punct", "toggle_full_shape",
+    "page", "select_char", "commit", "select_num",
+    "delete_word", "home", "end", "cycle_alt",
+}
+KEYMAP_DIRECTIONAL_ACTIONS = {
+    "letter", "syllable", "focus", "resize", "page", "select_char", "cycle_alt",
+}
+NON_ASCII_WS = {
+    0x0085, 0x00A0, 0x1680,
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+    0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+}
+# Windows 保留设备名（无论是否带扩展名都不能在 Windows 上创建文件）。
+WIN_RESERVED_NAMES = (
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def is_win_reserved_name(name):
+    stem = name.split(".", 1)[0].lower()
+    return stem in WIN_RESERVED_NAMES
 # 插件只是数据：带这些扩展名的文件一律拒绝。
 FORBIDDEN = {".lua", ".py", ".pyc", ".sh", ".bash", ".zsh", ".command", ".js", ".mjs", ".rb", ".pl",
              ".so", ".dylib", ".dll", ".exe", ".bat", ".cmd", ".ps1", ".app", ".jar", ".scpt", ".bin"}
@@ -58,6 +128,14 @@ class Manifest(dict):
     pass
 
 
+def ascii_trim(s):
+    return s.strip(" \t")
+
+
+def has_non_ascii_whitespace(s):
+    return any(ord(c) in NON_ASCII_WS for c in s)
+
+
 def strip_comment(s):
     out, quote = [], None
     for i, c in enumerate(s):
@@ -69,11 +147,11 @@ def strip_comment(s):
         elif c == "#" and (i == 0 or s[i - 1] in " \t"):
             break
         out.append(c)
-    return "".join(out).rstrip()
+    return "".join(out).rstrip(" \t")
 
 
 def scalar(s):
-    s = s.strip()
+    s = ascii_trim(s)
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
         return s[1:-1]
     return s
@@ -99,12 +177,12 @@ def split_flow_items(s):
 
 
 def flow(s):
-    s = s.strip()
+    s = ascii_trim(s)
     if s.startswith("[") and s.endswith("]"):
-        inner = s[1:-1].strip()
+        inner = ascii_trim(s[1:-1])
         return [scalar(x) for x in split_flow_items(inner)] if inner else []
     if s.startswith("{") and s.endswith("}"):
-        inner = s[1:-1].strip()
+        inner = ascii_trim(s[1:-1])
         out = {}
         for part in split_flow_items(inner) if inner else []:
             k, sep, v = part.partition(":")
@@ -117,19 +195,24 @@ def flow(s):
 
 def parse_manifest(text):
     """返回 (Manifest, 错误列表)。「key:」后面没有值时，下一层是映射（name: 值）或列表（- 项），看第一项。"""
+    if text.startswith("\ufeff"):
+        text = text[1:]
     m, errors, parent = Manifest(), [], None
     for n, raw in enumerate(text.replace("\r", "").split("\n"), 1):
         line = strip_comment(raw)
-        if not line.strip():
+        if not ascii_trim(line):
             continue
-        if "\t" in line[:len(line) - len(line.lstrip())]:
+        if has_non_ascii_whitespace(line):
+            errors.append(f"manifest.yaml 第 {n} 行：不能包含非 ASCII 空白字符")
+        lead = line[:len(line) - len(line.lstrip(" \t"))]
+        if "\t" in lead:
             errors.append(f"manifest.yaml 第 {n} 行：缩进不能用 Tab")
             continue
-        indent = len(line) - len(line.lstrip(" "))
-        body = line.strip()
+        indent = len(lead)
+        body = ascii_trim(line)
         if indent == 0:
             key, sep, value = body.partition(":")
-            if not sep or not key.strip():
+            if not sep or not ascii_trim(key):
                 errors.append(f"manifest.yaml 第 {n} 行：应为「键: 值」")
                 parent = None
                 continue
@@ -137,7 +220,7 @@ def parse_manifest(text):
             if key in m:
                 errors.append(f"manifest.yaml 第 {n} 行：{key} 重复")
             try:
-                m[key], parent = (flow(value), None) if value.strip() else (None, key)
+                m[key], parent = (flow(value), None) if ascii_trim(value) else (None, key)
             except ValueError:
                 # 和 NovaPlugins.swift、nova-windows 的 NovaPlugins.h 一样：值原样写出（带冒号后的空格）。
                 errors.append(f"manifest.yaml 第 {n} 行：看不懂 {value}")
@@ -154,7 +237,7 @@ def parse_manifest(text):
             m[parent].append(scalar(body[1:]))
             continue
         key, sep, value = body.partition(":")
-        if not sep or not key.strip():
+        if not sep or not ascii_trim(key):
             errors.append(f"manifest.yaml 第 {n} 行：应为「键: 值」")
             continue
         if m[parent] is None:
@@ -174,7 +257,7 @@ def parse_manifest(text):
 
 
 def version_tuple(v):
-    return tuple(int(x) for x in re.findall(r"\d+", v))
+    return tuple(int(x) for x in re.findall(r"[0-9]+", v))
 
 
 def sha256(data):
@@ -278,18 +361,18 @@ def check_shuangpin(m, data, syllables, errors, warnings):
 
 def check_aux(data, base, errors, warnings):
     table = {}
-    for n, line in enumerate(read_lines(data, "aux.tsv", errors), 1):
+    for n, line in enumerate(read_lines(data, "codes.tsv", errors), 1):
         parts = line.split("\t")
         if len(parts) != 2 or len(parts[0]) != 1:
-            errors.append(f"aux.tsv 第 {n} 行：应为「一个字<Tab>辅助码[,辅助码…]」")
+            errors.append(f"codes.tsv 第 {n} 行：应为「一个字<Tab>辅助码[,辅助码…]」")
             continue
         ch, codes = parts
         bad = [c for c in codes.split(",") if not re.fullmatch(r"[a-z]{2}", c)]
         if bad:
-            errors.append(f"aux.tsv 第 {n} 行：辅助码要是两个小写字母，{','.join(bad)} 不是")
+            errors.append(f"codes.tsv 第 {n} 行：辅助码要是两个小写字母，{','.join(bad)} 不是")
             continue
         if ch in table:
-            errors.append(f"aux.tsv 第 {n} 行：{ch} 重复")
+            errors.append(f"codes.tsv 第 {n} 行：{ch} 重复")
             continue
         table[ch] = codes
     if base is None:
@@ -347,19 +430,45 @@ def check_table(m, data, errors, warnings):
         errors.append(f"table.tsv 词条太少（{count} 条，至少 100 条）")
 
 
-def check_dict(data, syllables, errors, warnings):
+def check_dict(m, data, syllables, errors, warnings):
+    lang = "zh"
+    if "lang" in m:
+        raw_lang = m["lang"]
+        if not isinstance(raw_lang, str) or raw_lang not in ("zh", "en"):
+            errors.append("lang 只能是 zh 或 en")
+        else:
+            lang = raw_lang
     count, bad_lines, unknown_syl = 0, 0, 0
     for n, line in enumerate(read_lines(data, "words.tsv", errors), 1):
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
+        if lang == "en":
+            if len(parts) not in (1, 2) or not parts[0]:
+                bad_lines += 1
+                if bad_lines <= 5:
+                    errors.append(f"words.tsv 第 {n} 行：英文词库应为「单词[<Tab>权重]」")
+                continue
+            word = parts[0]
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9'.-]{0,63}", word):
+                bad_lines += 1
+                if bad_lines <= 5:
+                    errors.append(f"words.tsv 第 {n} 行：英文词条格式不对：{word}")
+                continue
+            if len(parts) == 2 and parts[1] and not re.fullmatch(r"[0-9]+", parts[1]):
+                bad_lines += 1
+                if bad_lines <= 5:
+                    errors.append(f"words.tsv 第 {n} 行：权重应为非负整数，现在是 {parts[1]}")
+                continue
+            count += 1
+            continue
         if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
             bad_lines += 1
             if bad_lines <= 5:
                 errors.append(f"words.tsv 第 {n} 行：应为「词<Tab>空格分隔拼音[<Tab>权重]」")
             continue
         word, py = parts[0], parts[1]
-        if len(parts) == 3 and parts[2] and not re.fullmatch(r"\d+", parts[2]):
+        if len(parts) == 3 and parts[2] and not re.fullmatch(r"[0-9]+", parts[2]):
             bad_lines += 1
             if bad_lines <= 5:
                 errors.append(f"words.tsv 第 {n} 行：权重应为非负整数，现在是 {parts[2]}")
@@ -393,18 +502,87 @@ def check_theme(data, errors):
         return
     has_content = False
     has_name = False
+    section = ""
+    bad_fields = []
     for line in lines:
-        s = strip_comment(line).strip()
+        raw = strip_comment(line)
+        s = ascii_trim(raw)
         if not s:
             continue
         has_content = True
-        if ":" in s and scalar(s.split(":", 1)[0]) == "name":
-            has_name = True
+        indent = len(raw) - len(raw.lstrip(" "))
+        if ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        key = scalar(k)
+        val = ascii_trim(v)
+        if indent == 0:
+            if key == "name":
+                has_name = True
+            if key == "appearance":
+                av = scalar(val)
+                if av not in ("light", "dark"):
+                    errors.append(f"theme.yaml 的 appearance 只能是 light 或 dark，现在是 {av}")
+            if key not in THEME_TOP_KEYS:
+                bad_fields.append(key)
+                section = ""
+            elif key in THEME_SECTION_KEYS and val == "":
+                section = key
+            else:
+                section = ""
+        elif section in THEME_SECTION_KEYS:
+            if key not in THEME_SECTION_KEYS[section]:
+                bad_fields.append(f"{section}/{key}")
     if not has_content:
         errors.append("theme.yaml 为空")
         return
     if not has_name:
         errors.append("theme.yaml 缺少 name:")
+    for f in bad_fields[:5]:
+        errors.append(f"theme.yaml 含有未知字段：{f}")
+    if len(bad_fields) > 5:
+        errors.append(f"theme.yaml 另有 {len(bad_fields) - 5} 个未知字段")
+
+
+def check_punct(data, errors):
+    before = len(errors)
+    lines = read_lines(data, "symbols.yaml", errors)
+    if len(errors) > before:
+        return
+    count = 0
+    bad = 0
+    for line in lines:
+        raw = strip_comment(line)
+        s = ascii_trim(raw)
+        if not s:
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent > 0:
+            continue
+        if ":" not in s:
+            continue
+        k = scalar(s.split(":", 1)[0])
+        if not re.fullmatch(r"/[a-z]{1,16}", k):
+            bad += 1
+            if bad <= 5:
+                errors.append(f"symbols.yaml 键名必须以 / 加小写字母开头：{k}")
+            continue
+        if k[1] in ("o", "u"):
+            bad += 1
+            if bad <= 5:
+                errors.append(f"symbols.yaml 键名不能以 /o 或 /u 开头：{k}")
+            continue
+        count += 1
+    if count == 0 and bad == 0:
+        errors.append("symbols.yaml 为空")
+
+
+def is_valid_keymap_step(act, has_step, step):
+    if act == "select_num":
+        return has_step and len(step) == 1 and "1" <= step <= "9"
+    if act in KEYMAP_DIRECTIONAL_ACTIONS:
+        return not has_step or step in ("1", "-1")
+    return not has_step
 
 
 def check_keymap(data, errors):
@@ -412,7 +590,66 @@ def check_keymap(data, errors):
     lines = read_lines(data, "keys.yaml", errors)
     if len(errors) > before:
         return
-    if not any(strip_comment(line).strip() for line in lines):
+    has_content = False
+    in_bindings = False
+    for n, line in enumerate(lines, 1):
+        raw = strip_comment(line)
+        s = ascii_trim(raw)
+        if not s:
+            continue
+        has_content = True
+        lead = raw[:len(raw) - len(raw.lstrip(" \t"))]
+        if "\t" in lead:
+            errors.append(f"keys.yaml 第 {n} 行：缩进不能用 Tab")
+            continue
+        indent = len(lead)
+        if ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        key = scalar(k)
+        val_raw = ascii_trim(v)
+        val = scalar(v)
+        if indent == 0:
+            in_bindings = (key == "bindings" and val_raw == "")
+        elif in_bindings:
+            spec = ascii_trim(key)
+            if not spec:
+                errors.append(f"keys.yaml 第 {n} 行：无法识别的按键：{key}")
+            else:
+                parts = ["+"] if spec == "+" else spec.split("+")
+                has_ctrl = False
+                has_alt = False
+                mod_ok = True
+                for part in parts[:-1]:
+                    mod = ascii_trim(part).lower()
+                    if mod in ("ctrl", "control"):
+                        has_ctrl = True
+                    elif mod in ("alt", "option", "opt", "meta"):
+                        has_alt = True
+                    elif mod == "shift":
+                        pass
+                    else:
+                        errors.append(f"keys.yaml 第 {n} 行：未知修饰键 {mod}（{key}）")
+                        mod_ok = False
+                        break
+                if mod_ok:
+                    key_part = ascii_trim(parts[-1])
+                    kl = key_part.lower()
+                    is_no_mod = kl in KEYMAP_NO_MOD_KEYS
+                    is_mod_req = (kl in KEYMAP_MOD_REQUIRED_KEYS) or (
+                        len(key_part) == 1 and 0x21 <= ord(key_part[0]) <= 0x7E
+                    )
+                    if not (is_no_mod or is_mod_req):
+                        errors.append(f"keys.yaml 第 {n} 行：无法识别的按键：{key}")
+                    elif is_mod_req and not (has_ctrl or has_alt):
+                        errors.append(f"keys.yaml 第 {n} 行：按键 {key} 必须搭配 ctrl 或 alt 修饰键")
+            act, sep, step = val.partition(":")
+            has_step = bool(sep)
+            if act not in KEYMAP_ACTIONS:
+                errors.append(f"keys.yaml 第 {n} 行：未知动作：{act}")
+            elif not is_valid_keymap_step(act, has_step, step):
+                errors.append(f"keys.yaml 第 {n} 行：动作 {act} 的参数不合法：{val}")
+    if not has_content:
         errors.append("keys.yaml 为空")
 
 
@@ -463,7 +700,7 @@ def check_algebra(data, errors):
                 errors.append(f"rules.tsv 第 {n} 行：拼写应为小写英文字母，现在是 {src} -> {dst}")
             continue
         if len(parts) == 4 and parts[3]:
-            if not re.fullmatch(r"\d+(\.\d+)?", parts[3]) or float(parts[3]) <= 0:
+            if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", parts[3]) or float(parts[3]) <= 0:
                 bad_lines += 1
                 if bad_lines <= 5:
                     errors.append(f"rules.tsv 第 {n} 行：代价应为正数，现在是 {parts[3]}")
@@ -569,7 +806,7 @@ def check_hook(data, errors):
 
 
 SETTING_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
-FINITE_NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+FINITE_NUM_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 
 
 def parse_finite_num(s):
@@ -620,7 +857,7 @@ def check_settings(m, errors):
             ok = bool(opts_raw)
             for item in opts_raw.split("|") if opts_raw else []:
                 ov, sep, ot = item.partition(":")
-                ov, ot = ov.strip(), ot.strip()
+                ov, ot = ascii_trim(ov), ascii_trim(ot)
                 if not sep or not ov or not ot or ov in seen_vals:
                     ok = False
                     break
@@ -634,10 +871,17 @@ def check_settings(m, errors):
 
 
 def is_unit_open_float(s):
-    if not isinstance(s, str) or not re.fullmatch(r"\d+\.\d+", s):
+    if not isinstance(s, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", s):
         return False
     whole, frac = s.split(".", 1)
     return all(c == "0" for c in whole) and any(c in "123456789" for c in frac)
+
+
+def is_reranker_weight(s):
+    if not isinstance(s, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", s):
+        return False
+    val = float(s)
+    return 0.0 <= val <= 5.0
 
 
 def check_model(m, data, errors):
@@ -649,6 +893,10 @@ def check_model(m, data, errors):
         arch = m["arch"] if isinstance(m["arch"], str) else ""
         if arch not in ("gpt2", "llama", "qwen2", "qwen3", "qwen35"):
             errors.append(f"arch 只能是 gpt2、llama、qwen2、qwen3 或 qwen35，现在是 {arch}")
+    if "role" in m:
+        role = m["role"] if isinstance(m["role"], str) else ""
+        if role not in ("primary", "reranker"):
+            errors.append(f"role 只能是 primary 或 reranker，现在是 {role}")
     if "tokenizer" in m:
         tok = m["tokenizer"] if isinstance(m["tokenizer"], str) else ""
         listed = m.get("files")
@@ -658,13 +906,17 @@ def check_model(m, data, errors):
             errors.append(f"tokenizer 指定的 {tok} 不在 manifest 的 files 里")
     if "context" in m:
         ctx = m["context"] if isinstance(m["context"], str) else ""
-        if not re.fullmatch(r"\d+", ctx) or not any(c in "123456789" for c in ctx):
+        if not re.fullmatch(r"[0-9]+", ctx) or not any(c in "123456789" for c in ctx):
             errors.append(f"context 应为正整数，现在是 {ctx}")
     for key in ("tau", "repick_tau"):
         if key in m:
             val = m[key] if isinstance(m[key], str) else ""
             if not is_unit_open_float(val):
                 errors.append(f"{key} 应为 0 到 1 之间的小数，现在是 {val}")
+    if "reranker_weight" in m:
+        val = m["reranker_weight"] if isinstance(m["reranker_weight"], str) else ""
+        if not is_reranker_weight(val):
+            errors.append(f"reranker_weight 应为 0 到 5 之间的数字，现在是 {val}")
 
 
 def check_files(files, m, errors):
@@ -715,11 +967,53 @@ def check(files, manifest_text, syllables=None, base=None, folder_name=None):
     ptype = m.get("type")
     if ptype not in TYPES:
         errors.append(f"type 只能是 {' | '.join(TYPES)}")
+    else:
+        allowed_keys = COMMON_MANIFEST_KEYS | TYPE_MANIFEST_KEYS[ptype]
+        for k in m:
+            if k not in allowed_keys:
+                errors.append(f"manifest 含有未知字段：{k}")
+    if "api_version" in m:
+        av = m["api_version"] if isinstance(m["api_version"], str) else ""
+        if av not in ("1", "2"):
+            errors.append(f"api_version 应为 1 或 2，现在是 {av}")
+    if ptype == "hook":
+        if "priority" in m:
+            pr = m["priority"] if isinstance(m["priority"], str) else ""
+            if not re.fullmatch(r"0|-?[1-9][0-9]{0,3}", pr, re.ASCII) or not (-1000 <= int(pr) <= 1000):
+                errors.append(f"priority 应为 -1000 到 1000 的整数，现在是 {pr}")
+        if "hook_point" in m:
+            hp = m["hook_point"]
+            if isinstance(hp, dict):
+                errors.append("hook_point 应为列表或逗号分隔字符串")
+            else:
+                items = hp if isinstance(hp, list) else [ascii_trim(x) for x in str(hp).split(",") if ascii_trim(x)]
+                for item in items:
+                    if item not in ALLOWED_HOOK_POINTS:
+                        errors.append(f"hook_point 含有无效回调：{item}")
+        if "capabilities" in m:
+            caps = m["capabilities"]
+            if isinstance(caps, dict):
+                errors.append("capabilities 应为列表或逗号分隔字符串")
+            else:
+                items = caps if isinstance(caps, list) else [ascii_trim(x) for x in str(caps).split(",") if ascii_trim(x)]
+                for item in items:
+                    if item not in ALLOWED_CAPABILITIES:
+                        errors.append(f"capabilities 含有未知能力：{item}")
+    if ptype == "algebra" and "mode" in m:
+        mode = m["mode"] if isinstance(m["mode"], str) else ""
+        if mode not in ("append", "replace"):
+            errors.append(f"mode 只能是 append 或 replace，现在是 {mode}")
+    if ptype == "theme" and "appearance" in m:
+        av = m["appearance"] if isinstance(m["appearance"], str) else ""
+        if av not in ("light", "dark"):
+            errors.append(f"appearance 只能是 light 或 dark，现在是 {av}")
     if isinstance(m.get("min_nova"), str) and version_tuple(m["min_nova"]) > version_tuple(NOVA_VERSION):
         errors.append(f"要 Nova {m['min_nova']} 以上")
     for name in files:
         if not FILE_RE.match(name):
             errors.append(f"文件名 {name} 不合规（不能有子文件夹）")
+        elif is_win_reserved_name(name):
+            errors.append(f"文件名 {name} 是 Windows 保留设备名，跨平台插件不能使用")
     check_files(files, m, errors)
     check_settings(m, errors)
     need = NEEDS.get(ptype)
@@ -732,7 +1026,7 @@ def check(files, manifest_text, syllables=None, base=None, folder_name=None):
     elif ptype == "table":
         check_table(m, files[need], errors, warnings)
     elif ptype == "dict":
-        check_dict(files[need], syllables, errors, warnings)
+        check_dict(m, files[need], syllables, errors, warnings)
     elif ptype == "theme":
         check_theme(files[need], errors)
     elif ptype == "keymap":
@@ -745,6 +1039,8 @@ def check(files, manifest_text, syllables=None, base=None, folder_name=None):
         check_algebra(files[need], errors)
     elif ptype == "model":
         check_model(m, files[need], errors)
+    elif ptype == "punct":
+        check_punct(files[need], errors)
     return m, errors, warnings
 
 

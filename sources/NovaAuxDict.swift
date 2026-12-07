@@ -7,7 +7,7 @@
 //  词库里每个字后面带两个形码（`an;oy`），app 里预编译的词库（SharedSupport/build）用自然码形码。
 //  万象各辅助码版本的词条完全一样，形码只跟字有关，所以 app 只带一份不含形码的词条表
 //  （SharedSupport/nova_aux/nova_wx.base.xz，xz 压缩）和每种形码一张「字 → 形码」表：
-//  每种形码是一个辅助码插件（plugins/aux-<方案>/aux.tsv，见 docs/plugins.md），用户也可以导入别的。
+//  每种形码是一个辅助码插件（plugins/aux-<方案>/codes.tsv，见 docs/plugins.md），用户也可以导入别的。
 //  用户选了别的形码时：
 //    1. 生成 nova_wx.dict.yaml、nova_wx_jp.dict.yaml，写进用户目录。规则见 scripts/wanxiang/aux_tables.py，
 //       两边的输出逐字节一致。
@@ -143,7 +143,7 @@ final class NovaAuxBuilder: ObservableObject {
     guard let plugin = NovaPluginStore.shared.plugin(scheme, type: "aux") else { throw NovaAux.Failure.missing("辅助码插件 \(scheme)") }
     let label = plugin.label
     let baseURL = NovaAux.dataDir.appendingPathComponent("nova_wx.base.xz")
-    let auxURL = plugin.url.appendingPathComponent("aux.tsv")
+    let auxURL = plugin.url.appendingPathComponent("codes.tsv")
     guard let packed = try? Data(contentsOf: baseURL) else { throw NovaAux.Failure.missing(baseURL.lastPathComponent) }
     guard let auxData = try? Data(contentsOf: auxURL) else { throw NovaAux.Failure.missing(auxURL.lastPathComponent) }
     guard let base = try? (packed as NSData).decompressed(using: .lzma) as Data else {

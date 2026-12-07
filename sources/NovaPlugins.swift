@@ -3,7 +3,7 @@
 //  Squirrel
 //
 //  插件（docs/plugins.md）：读 manifest、校验、列出、导入、删除。插件只是数据：双拼方案（keys.tsv）、
-//  辅助码（aux.tsv）。内置插件在 SharedSupport/plugins/<id>/，用户插件在用户目录的 plugins/<id>/，
+//  辅助码（codes.tsv）。内置插件在 SharedSupport/plugins/<id>/，用户插件在用户目录的 plugins/<id>/，
 //  id 相同时用户的优先。
 //
 //  校验规则和 scripts/novaplugin.py 一样（nova-plugins 仓库的 CI 用那个），改一边要改另一边。
@@ -27,6 +27,34 @@ struct NovaManifest {
 
   subscript(_ key: String) -> String? { scalars[key] }
 
+  fileprivate static func asciiTrim(_ s: Substring) -> String {
+    let us = s.unicodeScalars
+    var a = us.startIndex
+    var b = us.endIndex
+    while a < b && (us[a].value == 0x20 || us[a].value == 0x09) { a = us.index(after: a) }
+    while b > a {
+      let prev = us.index(before: b)
+      if us[prev].value == 0x20 || us[prev].value == 0x09 { b = prev } else { break }
+    }
+    return String(us[a..<b])
+  }
+
+  fileprivate static func asciiTrim(_ s: String) -> String {
+    asciiTrim(s[...])
+  }
+
+  fileprivate static func hasNonASCIIWhitespace(_ s: String) -> Bool {
+    for sc in s.unicodeScalars {
+      switch sc.value {
+      case 0x0085, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+        return true
+      default:
+        break
+      }
+    }
+    return false
+  }
+
   fileprivate static func stripComment(_ line: String) -> String {
     var out = ""
     var quote: Character?
@@ -47,7 +75,7 @@ struct NovaManifest {
   }
 
   fileprivate static func scalar(_ s: Substring) -> String {
-    let t = s.trimmingCharacters(in: .whitespaces)
+    let t = asciiTrim(s)
     if t.count >= 2, let f = t.first, f == t.last, f == "\"" || f == "'" {
       return String(t.dropFirst().dropLast())
     }
@@ -78,13 +106,13 @@ struct NovaManifest {
   }
 
   private static func flow(_ s: Substring) -> Flow? {
-    let t = s.trimmingCharacters(in: .whitespaces)
+    let t = asciiTrim(s)
     if t.hasPrefix("[") && t.hasSuffix("]") {
-      let inner = t.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+      let inner = asciiTrim(t.dropFirst().dropLast())
       return .list(inner.isEmpty ? [] : splitFlowItems(inner[...]).map { scalar($0) })
     }
     if t.hasPrefix("{") && t.hasSuffix("}") {
-      let inner = t.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+      let inner = asciiTrim(t.dropFirst().dropLast())
       var map = [String: String]()
       if !inner.isEmpty {
         for part in splitFlowItems(inner[...]) {
@@ -108,20 +136,25 @@ struct NovaManifest {
     var errors = [String]()
     var parent: String?
     var pending = Set<String>()  // 「键:」后面还没有内容的
-    let lines = text.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n")
+    var cleaned = text
+    if cleaned.hasPrefix("\u{FEFF}") { cleaned.removeFirst() }
+    let lines = cleaned.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n")
     for (index, raw) in lines.enumerated() {
       let n = index + 1
       let line = stripComment(raw)
-      if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+      if asciiTrim(line).isEmpty { continue }
+      if hasNonASCIIWhitespace(line) {
+        errors.append("manifest.yaml 第 \(n) 行：不能包含非 ASCII 空白字符")
+      }
       let lead = line.prefix { $0 == " " || $0 == "\t" }
       if lead.contains("\t") {
         errors.append("manifest.yaml 第 \(n) 行：缩进不能用 Tab")
         continue
       }
       let indent = lead.count
-      let body = line.trimmingCharacters(in: .whitespaces)
+      let body = asciiTrim(line)
       if indent == 0 {
-        guard let colon = body.firstIndex(of: ":"), colon != body.startIndex else {
+        guard let colon = body.firstIndex(of: ":"), !asciiTrim(body[..<colon]).isEmpty else {
           errors.append("manifest.yaml 第 \(n) 行：应为「键: 值」")
           parent = nil
           continue
@@ -130,7 +163,7 @@ struct NovaManifest {
         let value = body[body.index(after: colon)...]
         if m.keys.contains(key) { errors.append("manifest.yaml 第 \(n) 行：\(key) 重复") }
         m.keys.append(key)
-        if value.trimmingCharacters(in: .whitespaces).isEmpty {
+        if asciiTrim(value).isEmpty {
           parent = key
           pending.insert(key)
           continue
@@ -157,7 +190,7 @@ struct NovaManifest {
         m.lists[p]!.append(scalar(body.dropFirst()))
         continue
       }
-      guard let colon = body.firstIndex(of: ":"), colon != body.startIndex else {
+      guard let colon = body.firstIndex(of: ":"), !asciiTrim(body[..<colon]).isEmpty else {
         errors.append("manifest.yaml 第 \(n) 行：应为「键: 值」")
         continue
       }
@@ -221,11 +254,11 @@ struct NovaBaseChars {
 struct NovaPluginCheck {
   static let idPattern = try! NSRegularExpression(pattern: "^[a-z0-9_-]{1,64}$")
   static let filePattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model"]
+  static let types = ["shuangpin", "aux", "table", "dict", "theme", "keymap", "phrase", "hook", "algebra", "model", "punct"]
   static let required = ["id", "type", "name", "version", "author", "license", "files"]
   static let needs = [
     "shuangpin": "keys.tsv",
-    "aux": "aux.tsv",
+    "aux": "codes.tsv",
     "table": "table.tsv",
     "dict": "words.tsv",
     "theme": "theme.yaml",
@@ -234,7 +267,72 @@ struct NovaPluginCheck {
     "hook": "hook.lua",
     "algebra": "rules.tsv",
     "model": "model.gguf",
+    "punct": "symbols.yaml",
   ]
+  static let commonManifestKeys: Set<String> = [
+    "id", "type", "name", "version", "author", "license", "files",
+    "description", "homepage", "source", "min_nova", "api_version", "settings",
+  ]
+  static let typeManifestKeys: [String: Set<String>] = [
+    "shuangpin": ["semicolon", "keymap", "unreachable"],
+    "aux": ["label"],
+    "table": ["max_code_len", "alphabet", "delimiter"],
+    "dict": ["lang"],
+    "theme": ["appearance"],
+    "keymap": ["bindings"],
+    "phrase": [],
+    "hook": ["priority", "hook_point", "capabilities"],
+    "algebra": ["mode"],
+    "model": ["arch", "role", "tokenizer", "context", "tau", "repick_tau", "reranker_weight", "eval", "charmap", "rare"],
+    "punct": [],
+  ]
+  static let allowedCapabilities: Set<String> = ["clear_composition", "override_empty_tree"]
+  static let allowedHookPoints: Set<String> = [
+    "key", "translate", "filter", "commit", "idle",
+    "on_key", "on_translate", "on_filter", "on_commit", "on_idle",
+  ]
+  static let themeTopKeys: Set<String> = ["version", "name", "author", "appearance", "font", "shape", "colors"]
+  static let themeSectionKeys: [String: Set<String>] = [
+    "font": ["face", "mono", "size"],
+    "shape": ["card_radius", "chip_radius", "edge", "chip_padding", "column_gap", "row_height", "chip_height"],
+    "colors": [
+      "blue", "purple", "orange", "green", "chip_text", "focus", "focus_text",
+      "alt_fill", "alt_hover", "card", "text", "dim", "share", "branch",
+    ],
+  ]
+  static let keymapNoModKeys: Set<String> = [
+    "left", "right", "up", "down",
+    "home", "end",
+    "page_up", "pageup", "pgup", "page_down", "pagedown", "pgdn",
+    "delete", "del",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+  ]
+  static let keymapModRequiredKeys: Set<String> = [
+    "tab", "iso_left_tab", "return", "enter", "backspace", "escape", "esc", "space",
+    "comma", "period",
+    "bracketleft", "bracket_left", "bracketright", "bracket_right",
+    "semicolon", "minus", "equal", "slash", "backslash",
+  ]
+  static let keymapActions: Set<String> = [
+    "letter", "syllable", "focus", "resize",
+    "toggle_ascii", "toggle_punct", "toggle_full_shape",
+    "page", "select_char", "commit", "select_num",
+    "delete_word", "home", "end", "cycle_alt",
+  ]
+  static let keymapDirectionalActions: Set<String> = [
+    "letter", "syllable", "focus", "resize", "page", "select_char", "cycle_alt",
+  ]
+  /// Windows 保留设备名（无论是否带扩展名都不能在 Windows 上创建文件）。
+  static let winReservedNames: Set<String> = [
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+  ]
+
+  static func isWinReservedName(_ name: String) -> Bool {
+    let stem = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? name
+    return winReservedNames.contains(stem.lowercased())
+  }
   /// 插件只是数据：带这些扩展名的文件一律拒绝。
   static let forbidden: Set<String> = ["lua", "py", "pyc", "sh", "bash", "zsh", "command", "js", "mjs", "rb", "pl",
                                        "so", "dylib", "dll", "exe", "bat", "cmd", "ps1", "app", "jar", "scpt", "bin"]
@@ -261,7 +359,18 @@ struct NovaPluginCheck {
   static func sha256(_ data: Data) -> String { NovaSHA256.hex(data) }
 
   static func versionTuple(_ v: String) -> [Int] {
-    v.split { !$0.isNumber }.compactMap { Int($0) }
+    var out = [Int]()
+    var digits = ""
+    for b in v.utf8 {
+      if b >= 0x30 && b <= 0x39 {
+        digits.append(Character(UnicodeScalar(b)))
+      } else if !digits.isEmpty {
+        if let n = Int(digits) { out.append(n) }
+        digits.removeAll(keepingCapacity: true)
+      }
+    }
+    if !digits.isEmpty, let n = Int(digits) { out.append(n) }
+    return out
   }
 
   static func lines(_ data: Data, _ name: String, _ errors: inout [String]) -> [String] {
@@ -290,13 +399,82 @@ struct NovaPluginCheck {
     if let folderName, !id.isEmpty, folderName != id { errors.append("文件夹名 \(folderName) 和 id \(id) 不一致") }
     let type = m["type"] ?? ""
     if !Self.types.contains(type) {
-      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model")
+      errors.append("type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct")
+    } else {
+      let allowedKeys = Self.commonManifestKeys.union(Self.typeManifestKeys[type] ?? [])
+      for k in m.keys where !allowedKeys.contains(k) && (m.scalars[k] != nil || m.lists[k] != nil || m.maps[k] != nil) {
+        errors.append("manifest 含有未知字段：\(k)")
+      }
+    }
+    if m.keys.contains("api_version") {
+      let av = m["api_version"] ?? ""
+      if av != "1" && av != "2" {
+        errors.append("api_version 应为 1 或 2，现在是 \(av)")
+      }
+    }
+    if type == "hook" {
+      if m.keys.contains("priority") {
+        let pr = m["priority"] ?? ""
+        let prBytes = Array(pr.utf8)
+        let prOK: Bool = {
+          if prBytes == [0x30] { return true }
+          guard !prBytes.isEmpty else { return false }
+          let idx = prBytes[0] == 0x2D ? 1 : 0
+          let digits = prBytes.count - idx
+          guard digits >= 1 && digits <= 4 else { return false }
+          guard prBytes[idx] >= 0x31 && prBytes[idx] <= 0x39 else { return false }
+          for i in (idx + 1)..<prBytes.count {
+            if prBytes[i] < 0x30 || prBytes[i] > 0x39 { return false }
+          }
+          guard let v = Int(pr) else { return false }
+          return v >= -1000 && v <= 1000
+        }()
+        if !prOK {
+          errors.append("priority 应为 -1000 到 1000 的整数，现在是 \(pr)")
+        }
+      }
+      if m.keys.contains("hook_point") {
+        if m.maps["hook_point"] != nil {
+          errors.append("hook_point 应为列表或逗号分隔字符串")
+        } else {
+          let items: [String] = m.lists["hook_point"] ?? (m["hook_point"] ?? "").split(separator: ",").map { NovaManifest.asciiTrim($0) }.filter { !$0.isEmpty }
+          for item in items where !Self.allowedHookPoints.contains(item) {
+            errors.append("hook_point 含有无效回调：\(item)")
+          }
+        }
+      }
+      if m.keys.contains("capabilities") {
+        if m.maps["capabilities"] != nil {
+          errors.append("capabilities 应为列表或逗号分隔字符串")
+        } else {
+          let items: [String] = m.lists["capabilities"] ?? (m["capabilities"] ?? "").split(separator: ",").map { NovaManifest.asciiTrim($0) }.filter { !$0.isEmpty }
+          for item in items where !Self.allowedCapabilities.contains(item) {
+            errors.append("capabilities 含有未知能力：\(item)")
+          }
+        }
+      }
+    }
+    if type == "algebra", m.keys.contains("mode") {
+      let mode = m["mode"] ?? ""
+      if mode != "append" && mode != "replace" {
+        errors.append("mode 只能是 append 或 replace，现在是 \(mode)")
+      }
+    }
+    if type == "theme", m.keys.contains("appearance") {
+      let av = m["appearance"] ?? ""
+      if av != "light" && av != "dark" {
+        errors.append("appearance 只能是 light 或 dark，现在是 \(av)")
+      }
     }
     if let minNova = m["min_nova"], Self.versionTuple(novaVersion).lexicographicallyPrecedes(Self.versionTuple(minNova)) {
       errors.append("要 Nova \(minNova) 以上")
     }
-    for name in files.keys.sorted() where !Self.matches(Self.filePattern, name) {
-      errors.append("文件名 \(name) 不合规（不能有子文件夹）")
+    for name in files.keys.sorted() {
+      if !Self.matches(Self.filePattern, name) {
+        errors.append("文件名 \(name) 不合规（不能有子文件夹）")
+      } else if Self.isWinReservedName(name) {
+        errors.append("文件名 \(name) 是 Windows 保留设备名，跨平台插件不能使用")
+      }
     }
     checkFiles(files)
     checkSettings()
@@ -312,6 +490,7 @@ struct NovaPluginCheck {
         else if type == "hook" { checkHook(data) }
         else if type == "algebra" { checkAlgebra(data) }
         else if type == "model" { checkModel(data) }
+        else if type == "punct" { checkPunct(data) }
       } else {
         errors.append("\(type) 插件要有 \(need)")
       }
@@ -418,19 +597,19 @@ struct NovaPluginCheck {
   private mutating func checkAux(_ data: Data, _ base: NovaBaseChars?) {
     var table = Set<UInt32>()
     let letters = Set("abcdefghijklmnopqrstuvwxyz")
-    for (index, line) in Self.lines(data, "aux.tsv", &errors).enumerated() {
+    for (index, line) in Self.lines(data, "codes.tsv", &errors).enumerated() {
       let n = index + 1
       let parts = line.components(separatedBy: "\t")
       guard parts.count == 2, parts[0].unicodeScalars.count == 1, let ch = parts[0].unicodeScalars.first else {
-        errors.append("aux.tsv 第 \(n) 行：应为「一个字<Tab>辅助码[,辅助码…]」")
+        errors.append("codes.tsv 第 \(n) 行：应为「一个字<Tab>辅助码[,辅助码…]」")
         continue
       }
       let bad = parts[1].components(separatedBy: ",").filter { $0.count != 2 || !$0.allSatisfy { letters.contains($0) } }
       if !bad.isEmpty {
-        errors.append("aux.tsv 第 \(n) 行：辅助码要是两个小写字母，\(bad.joined(separator: ",")) 不是")
+        errors.append("codes.tsv 第 \(n) 行：辅助码要是两个小写字母，\(bad.joined(separator: ",")) 不是")
         continue
       }
-      if !table.insert(ch.value).inserted { errors.append("aux.tsv 第 \(n) 行：\(parts[0]) 重复") }
+      if !table.insert(ch.value).inserted { errors.append("codes.tsv 第 \(n) 行：\(parts[0]) 重复") }
     }
     guard let base else {
       warnings.append("没有词条表，没查覆盖率")
@@ -495,12 +674,45 @@ struct NovaPluginCheck {
   }
 
   private mutating func checkDict(_ data: Data, _ syllables: [String: String]?) {
+    var lang = "zh"
+    if manifest.keys.contains("lang") {
+      if let raw = manifest.scalars["lang"], raw == "zh" || raw == "en" {
+        lang = raw
+      } else {
+        errors.append("lang 只能是 zh 或 en")
+      }
+    }
     var count = 0
     var badLines = 0
     var unknownSyl = 0
     for (index, line) in Self.lines(data, "words.tsv", &errors).enumerated() where !line.isEmpty && !line.hasPrefix("#") {
       let n = index + 1
       let parts = line.components(separatedBy: "\t")
+      if lang == "en" {
+        guard (parts.count == 1 || parts.count == 2), !parts[0].isEmpty else {
+          badLines += 1
+          if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：英文词库应为「单词[<Tab>权重]」") }
+          continue
+        }
+        let w = parts[0]
+        let bytes = Array(w.utf8)
+        let firstOK = !bytes.isEmpty && ((bytes[0] >= 0x41 && bytes[0] <= 0x5A) || (bytes[0] >= 0x61 && bytes[0] <= 0x7A))
+        let restOK = bytes.count <= 64 && bytes.allSatisfy { b in
+          (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x27 || b == 0x2E || b == 0x2D
+        }
+        if !firstOK || !restOK {
+          badLines += 1
+          if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：英文词条格式不对：\(w)") }
+          continue
+        }
+        if parts.count == 2, !parts[1].isEmpty, !parts[1].utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+          badLines += 1
+          if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：权重应为非负整数，现在是 \(parts[1])") }
+          continue
+        }
+        count += 1
+        continue
+      }
       guard (parts.count == 2 || parts.count == 3), !parts[0].isEmpty, !parts[1].isEmpty else {
         badLines += 1
         if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：应为「词<Tab>空格分隔拼音[<Tab>权重]」") }
@@ -537,12 +749,37 @@ struct NovaPluginCheck {
     if errors.count > before { return }
     var hasContent = false
     var hasName = false
+    var section = ""
+    var badFields = [String]()
     for line in lines {
-      let s = NovaManifest.stripComment(line).trimmingCharacters(in: .whitespaces)
+      let raw = NovaManifest.stripComment(line)
+      let s = NovaManifest.asciiTrim(raw)
       if s.isEmpty { continue }
       hasContent = true
-      if let colon = s.firstIndex(of: ":"), NovaManifest.scalar(s[..<colon]) == "name" {
-        hasName = true
+      let indent = raw.prefix(while: { $0 == " " }).count
+      guard let colon = s.firstIndex(of: ":") else { continue }
+      let key = NovaManifest.scalar(s[..<colon])
+      let val = NovaManifest.asciiTrim(s[s.index(after: colon)...])
+      if indent == 0 {
+        if key == "name" { hasName = true }
+        if key == "appearance" {
+          let av = NovaManifest.scalar(val[...])
+          if av != "light" && av != "dark" {
+            errors.append("theme.yaml 的 appearance 只能是 light 或 dark，现在是 \(av)")
+          }
+        }
+        if !Self.themeTopKeys.contains(key) {
+          badFields.append(key)
+          section = ""
+        } else if Self.themeSectionKeys[key] != nil && val.isEmpty {
+          section = key
+        } else {
+          section = ""
+        }
+      } else if let allowed = Self.themeSectionKeys[section] {
+        if !allowed.contains(key) {
+          badFields.append("\(section)/\(key)")
+        }
       }
     }
     if !hasContent {
@@ -550,13 +787,132 @@ struct NovaPluginCheck {
       return
     }
     if !hasName { errors.append("theme.yaml 缺少 name:") }
+    for f in badFields.prefix(5) { errors.append("theme.yaml 含有未知字段：\(f)") }
+    if badFields.count > 5 { errors.append("theme.yaml 另有 \(badFields.count - 5) 个未知字段") }
+  }
+
+  private mutating func checkPunct(_ data: Data) {
+    let before = errors.count
+    let lines = Self.lines(data, "symbols.yaml", &errors)
+    if errors.count > before { return }
+    var count = 0
+    var bad = 0
+    for line in lines {
+      let raw = NovaManifest.stripComment(line)
+      let s = NovaManifest.asciiTrim(raw)
+      if s.isEmpty { continue }
+      let indent = raw.prefix(while: { $0 == " " }).count
+      if indent > 0 { continue }
+      guard let colon = s.firstIndex(of: ":") else { continue }
+      let k = NovaManifest.scalar(s[..<colon])
+      let kb = Array(k.utf8)
+      let validKey = kb.count >= 2 && kb.count <= 17 && kb[0] == 0x2F && kb.dropFirst().allSatisfy { $0 >= 0x61 && $0 <= 0x7A }
+      if !validKey {
+        bad += 1
+        if bad <= 5 { errors.append("symbols.yaml 键名必须以 / 加小写字母开头：\(k)") }
+        continue
+      }
+      if kb[1] == 0x6F || kb[1] == 0x75 {
+        bad += 1
+        if bad <= 5 { errors.append("symbols.yaml 键名不能以 /o 或 /u 开头：\(k)") }
+        continue
+      }
+      count += 1
+    }
+    if count == 0 && bad == 0 {
+      errors.append("symbols.yaml 为空")
+    }
+  }
+
+  private static func asciiLower(_ s: String) -> String {
+    String(decoding: s.utf8.map { ($0 >= 0x41 && $0 <= 0x5A) ? ($0 + 0x20) : $0 }, as: UTF8.self)
+  }
+
+  private static func isValidKeymapStep(_ act: String, hasStep: Bool, step: Substring) -> Bool {
+    if act == "select_num" {
+      guard hasStep, step.utf8.count == 1, let b = step.utf8.first else { return false }
+      return b >= 0x31 && b <= 0x39
+    }
+    if keymapDirectionalActions.contains(act) {
+      return !hasStep || step == "1" || step == "-1"
+    }
+    return !hasStep
   }
 
   private mutating func checkKeymap(_ data: Data) {
     let before = errors.count
     let lines = Self.lines(data, "keys.yaml", &errors)
     if errors.count > before { return }
-    if !lines.contains(where: { !NovaManifest.stripComment($0).trimmingCharacters(in: .whitespaces).isEmpty }) {
+    var hasContent = false
+    var inBindings = false
+    for (index, line) in lines.enumerated() {
+      let n = index + 1
+      let raw = NovaManifest.stripComment(line)
+      let s = NovaManifest.asciiTrim(raw)
+      if s.isEmpty { continue }
+      hasContent = true
+      let lead = raw.prefix { $0 == " " || $0 == "\t" }
+      if lead.contains("\t") {
+        errors.append("keys.yaml 第 \(n) 行：缩进不能用 Tab")
+        continue
+      }
+      let indent = lead.count
+      guard let colon = s.firstIndex(of: ":") else { continue }
+      let key = NovaManifest.scalar(s[..<colon])
+      let valSub = s[s.index(after: colon)...]
+      let valRaw = NovaManifest.asciiTrim(valSub)
+      let val = NovaManifest.scalar(valSub)
+      if indent == 0 {
+        inBindings = (key == "bindings" && valRaw.isEmpty)
+      } else if inBindings {
+        let spec = NovaManifest.asciiTrim(key)
+        if spec.isEmpty {
+          errors.append("keys.yaml 第 \(n) 行：无法识别的按键：\(key)")
+        } else {
+          let parts: [Substring] = (spec == "+") ? [spec[...]] : spec.split(separator: "+", omittingEmptySubsequences: false)
+          var hasCtrl = false
+          var hasAlt = false
+          var modOK = true
+          if parts.count > 1 {
+            for part in parts.dropLast() {
+              let mod = Self.asciiLower(NovaManifest.asciiTrim(part))
+              if mod == "ctrl" || mod == "control" {
+                hasCtrl = true
+              } else if mod == "alt" || mod == "option" || mod == "opt" || mod == "meta" {
+                hasAlt = true
+              } else if mod == "shift" {
+              } else {
+                errors.append("keys.yaml 第 \(n) 行：未知修饰键 \(mod)（\(key)）")
+                modOK = false
+                break
+              }
+            }
+          }
+          if modOK {
+            let keyPart = NovaManifest.asciiTrim(parts.last!)
+            let kl = Self.asciiLower(keyPart)
+            let isNoMod = Self.keymapNoModKeys.contains(kl)
+            let kb = Array(keyPart.utf8)
+            let isModReq = Self.keymapModRequiredKeys.contains(kl) || (kb.count == 1 && kb[0] >= 0x21 && kb[0] <= 0x7E)
+            if !isNoMod && !isModReq {
+              errors.append("keys.yaml 第 \(n) 行：无法识别的按键：\(key)")
+            } else if isModReq && !(hasCtrl || hasAlt) {
+              errors.append("keys.yaml 第 \(n) 行：按键 \(key) 必须搭配 ctrl 或 alt 修饰键")
+            }
+          }
+        }
+        let vColon = val.firstIndex(of: ":")
+        let hasStep = vColon != nil
+        let act = vColon.map { String(val[..<$0]) } ?? val
+        let step = vColon.map { val[val.index(after: $0)...] } ?? val[val.endIndex...]
+        if !Self.keymapActions.contains(act) {
+          errors.append("keys.yaml 第 \(n) 行：未知动作：\(act)")
+        } else if !Self.isValidKeymapStep(act, hasStep: hasStep, step: step) {
+          errors.append("keys.yaml 第 \(n) 行：动作 \(act) 的参数不合法：\(val)")
+        }
+      }
+    }
+    if !hasContent {
       errors.append("keys.yaml 为空")
     }
   }
@@ -732,7 +1088,7 @@ struct NovaPluginCheck {
   }
 
   private static let settingKeyPattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9_]{1,64}$")
-  private static let finiteNumPattern = try! NSRegularExpression(pattern: "^-?\\d+(\\.\\d+)?$")
+  private static let finiteNumPattern = try! NSRegularExpression(pattern: "^-?[0-9]+(\\.[0-9]+)?$")
 
   fileprivate static func parseFiniteNumber(_ s: String?) -> Double? {
     guard let s, !s.isEmpty, matches(finiteNumPattern, s) else { return nil }
@@ -791,8 +1147,8 @@ struct NovaPluginCheck {
         if ok {
           for item in optsRaw.split(separator: "|", omittingEmptySubsequences: false) {
             guard let colon = item.firstIndex(of: ":") else { ok = false; break }
-            let ov = item[..<colon].trimmingCharacters(in: .whitespaces)
-            let ot = item[item.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            let ov = NovaManifest.asciiTrim(item[..<colon])
+            let ot = NovaManifest.asciiTrim(item[item.index(after: colon)...])
             if ov.isEmpty || ot.isEmpty || seenVals.contains(ov) { ok = false; break }
             seenVals.insert(ov)
           }
@@ -821,6 +1177,15 @@ struct NovaPluginCheck {
     return hasNonZero
   }
 
+  private static func isRerankerWeight(_ s: String) -> Bool {
+    guard !s.isEmpty else { return false }
+    let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 1 || parts.count == 2 else { return false }
+    guard parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) }) else { return false }
+    guard let v = Double(s), v.isFinite else { return false }
+    return v >= 0.0 && v <= 5.0
+  }
+
   private mutating func checkModel(_ data: Data) {
     if data.isEmpty {
       errors.append("model.gguf 为空")
@@ -831,6 +1196,12 @@ struct NovaPluginCheck {
       let arch = manifest["arch"] ?? ""
       if !["gpt2", "llama", "qwen2", "qwen3", "qwen35"].contains(arch) {
         errors.append("arch 只能是 gpt2、llama、qwen2、qwen3 或 qwen35，现在是 \(arch)")
+      }
+    }
+    if manifest.keys.contains("role") {
+      let role = manifest["role"] ?? ""
+      if role != "primary" && role != "reranker" {
+        errors.append("role 只能是 primary 或 reranker，现在是 \(role)")
       }
     }
     if manifest.keys.contains("tokenizer") {
@@ -853,6 +1224,12 @@ struct NovaPluginCheck {
       let val = manifest[key] ?? ""
       if !Self.isUnitOpenFloat(val) {
         errors.append("\(key) 应为 0 到 1 之间的小数，现在是 \(val)")
+      }
+    }
+    if manifest.keys.contains("reranker_weight") {
+      let val = manifest["reranker_weight"] ?? ""
+      if !Self.isRerankerWeight(val) {
+        errors.append("reranker_weight 应为 0 到 5 之间的数字，现在是 \(val)")
       }
     }
   }
@@ -944,8 +1321,10 @@ struct NovaPlugin: Identifiable, Hashable {
   var settings = [NovaPluginSetting]()
   /// 模型插件元数据（type == "model" 时有效）。
   var modelArch = ""
+  var modelRole = "primary"
   var modelTau = ""
   var modelRepickTau = ""
+  var modelRerankerWeight = ""
   var modelSizeBytes: Int64 = 0
   var modelEval = ""
   /// 用户插件，id 和某个内置插件相同（盖住了它）。
@@ -989,7 +1368,7 @@ enum NovaPlugins {
         errors.append("\(name)：插件里只能有普通文件，不能有文件夹或链接")
         continue
       }
-      if let data = try? Data(contentsOf: url) { files[name] = data } else { errors.append("\(name) 读不出来") }
+      if let data = try? Data(contentsOf: url, options: .mappedIfSafe) { files[name] = data } else { errors.append("\(name) 读不出来") }
     }
     let manifestURL = dir.appendingPathComponent("manifest.yaml")
     let attrs = try? fm.attributesOfItem(atPath: manifestURL.path)
@@ -1026,8 +1405,10 @@ enum NovaPlugins {
         plugin.settings = NovaPluginSetting.parseAll(from: m)
         if plugin.type == "model" {
           plugin.modelArch = m["arch"] ?? "gpt2"
+          plugin.modelRole = (m["role"] == "reranker") ? "reranker" : "primary"
           plugin.modelTau = m["tau"] ?? ""
           plugin.modelRepickTau = m["repick_tau"] ?? ""
+          plugin.modelRerankerWeight = m["reranker_weight"] ?? ""
           plugin.modelSizeBytes = Int64(files["model.gguf"]?.count ?? 0)
           if let evalMap = m.maps["eval"] {
             var parts = [String]()
@@ -1052,7 +1433,10 @@ enum NovaPlugins {
     }
     return byID.values.sorted { a, b in
       let ia = builtinOrder.firstIndex(of: a.id) ?? Int.max, ib = builtinOrder.firstIndex(of: b.id) ?? Int.max
-      return ia != ib ? ia < ib : a.name != b.name ? a.name < b.name : a.id < b.id
+      if ia != ib { return ia < ib }
+      if a.name != b.name { return a.name < b.name }
+      if a.id != b.id { return a.id < b.id }
+      return a.builtin != b.builtin ? a.builtin : a.key < b.key
     }
   }
 

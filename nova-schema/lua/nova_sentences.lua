@@ -6,12 +6,13 @@
 local bounds = require("nova_bounds")
 local dicts = require("nova_dicts")
 local picked = require("nova_picked")
+local quanpin = require("nova_quanpin")
 
 local MAX_WORD_SYLLABLES = 6   -- 一次查询覆盖的最长词
 local WORDS_PER_SPAN = 6       -- 每段保留的词数
 local BEAM = 8                 -- 每个位置保留的路径数
 local EXTRA = 5                -- 补几条整句
-local CACHE_LIMIT = 2000
+local CACHE_LIMIT = 600
 -- 全拼简拼的音节写成「声母键 + 通配符」两个字符（nVhV），见 nova.schema.yaml 的 abbrev 规则和 nova_quanpin。
 -- 它占的位置和完整音节一样宽，后面不跟辅助码。
 local WILDCARD = "V"
@@ -222,7 +223,7 @@ end
 -- 所以每段码最多查两次。翻译器给候选的顺序不随长度变（按码长、用户词、词典顺序），照存。
 -- 联想补全（completion）只在码到输入框末尾时出现，字数也和音节数对不上，组句时不要。
 local QUERY_LIMIT = 120  -- 用到的最深处是翻页 PAGE_LIMIT * 3 = 108；150 句实测与 300 输出一致
-local RAW_LIMIT = 4000
+local RAW_LIMIT = 600
 
 -- { {text, end, quality, 序号, nil, 是否联想补全}, ... }，序号从 1 数，整句候选也占一个。
 local function query_all(env, key)
@@ -868,6 +869,66 @@ local function char_alternatives(env, tokens, offsets, block, k, result, seen)
     end
 end
 
+local function parse_qp_map(prop)
+    if not prop or prop == "" then return nil end
+    local out = {}
+    for num in prop:gmatch("%d+") do out[#out + 1] = tonumber(num) end
+    return #out > 0 and out or nil
+end
+
+local function qp_raw_slice(env, from, to)
+    if not env.is_quanpin or not env.qp_raw or not env.qp_map then return nil end
+    local r1, r2 = env.qp_map[from + 1], env.qp_map[to + 1]
+    if not r1 or not r2 or r2 <= r1 then return nil end
+    return env.qp_raw:sub(r1 + 1, r2)
+end
+
+local function add_quanpin_span_splits(env, tokens, offsets, first, last, result, seen, limit_per_code)
+    if last - first + 1 > 4 then return 0 end
+    local raw_pieces, codes = {}, {}
+    for k = first, last do
+        local tok = tokens[k]
+        if #tok ~= 2 or not tok:match("^[a-z][a-z]$") then return 0 end
+        local f, t = offsets[k], offsets[k] + #tok
+        local piece = qp_raw_slice(env, f, t)
+        if not piece or not piece:match("^%l+$") then return 0 end
+        raw_pieces[#raw_pieces + 1] = piece
+        codes[#codes + 1] = tok
+    end
+    local splits = quanpin.alt_splits_for_span(raw_pieces, codes)
+    if not splits then return 0 end
+    local from = offsets[first]
+    local to = offsets[last] + #tokens[last]
+    local seg_input = env.seg_input or ""
+    local whole = (from == 0 and to == #seg_input)
+    local total_added = 0
+    for _, alt_zrm in ipairs(splits) do
+        local want_chars = #alt_zrm // 2
+        local added = 0
+        for _, word in ipairs(raw_words(env, alt_zrm).list) do
+            if added >= limit_per_code or #result >= MAX_ALTS then break end
+            if word[2] == #alt_zrm and utf8.len(word[1]) == want_chars and not seen[word[1]] then
+                seen[word[1]] = true
+                local rewrite = not whole and (seg_input:sub(1, from) .. alt_zrm .. seg_input:sub(to + 1)) or nil
+                result[#result + 1] = { text = word[1], to = to, code = rewrite }
+                added = added + 1
+                total_added = total_added + 1
+            end
+        end
+    end
+    return total_added
+end
+
+local function add_quanpin_split_alts(env, tokens, offsets, block, result, seen)
+    if not env.is_quanpin or block.aux_words then return end
+    add_quanpin_span_splits(env, tokens, offsets, block.first, block.last, result, seen, 2)
+    -- 整串 2–4 音节被误切成分散多块时（如 xinxianquan -> 新|县|权、qiongxiongjie -> 穷|凶|姐），
+    -- 在首块也尝试整串重切，让「信息安全」「穷凶极恶」「宫颈癌」「档案馆」直接出现在备选里。
+    if block.first == 1 and block.last < #tokens and #tokens <= 4 then
+        add_quanpin_span_splits(env, tokens, offsets, 1, #tokens, result, seen, 2)
+    end
+end
+
 local function alternatives(env, tokens, offsets, block, cursor_syllable)
     local result, seen = {}, { [block.text] = true }
     if cursor_syllable and block.last > block.first then
@@ -890,6 +951,10 @@ local function alternatives(env, tokens, offsets, block, cursor_syllable)
         end
     end
     local length = block.last - block.first + 1
+    if env.is_quanpin and not block.aux_words and (length <= 4 or (block.first == 1 and #tokens <= 4)) then
+        add(length, 2)
+        add_quanpin_split_alts(env, tokens, offsets, block, result, seen)
+    end
     add(length, MAX_SAME_LENGTH_ALTS)
     for other = length - 1, 1, -1 do add(other, 1) end
     for other = length + 1, MAX_BLOCK_SYLLABLES do add(other, 1) end
@@ -1053,6 +1118,36 @@ local function pick_overview(env, blocks, tokens, offsets, partial)
         end
     end
     if aux_labels > 0 or mode == "focus_only" then return end
+    -- 单块短词自适应（短词组直选直上屏，继续连打成多块后自动收起回到整句视图）：
+    -- 仅当整串输入为单一非固定、非辅助码块时，直接常显最多 5 个同音备选。
+    if #blocks == 1 and not partial then
+        local block = blocks[1]
+        if not block.pinned and not block.aux_words and not block.overview then
+            local alts = alternatives(env, tokens, offsets, block)
+            local limit = math.min(5, MAX_LABELS)
+            for i = #alts, limit + 1, -1 do alts[i] = nil end
+            if #alts > 0 then
+                block.overview = alts
+                labels = labels + #alts
+            end
+            return
+        end
+    end
+    -- 全拼整串（2–4 音节）被误切为多块时，若存在合法整串重切实词（如 xinxianquan -> 信息安全、
+    -- qiongxiongjie -> 穷凶极恶、gongjingai -> 宫颈癌、danganguan -> 档案馆），直接挂在首块常显备选，免按 Tab。
+    if env.is_quanpin and #blocks > 1 and #tokens <= 4 and not partial and not blocks[1].pinned and not blocks[1].aux_words then
+        local whole_alts, whole_seen = {}, {}
+        for _, b in ipairs(blocks) do whole_seen[b.text] = true end
+        if add_quanpin_span_splits(env, tokens, offsets, 1, #tokens, whole_alts, whole_seen, 2) > 0 then
+            blocks[1].overview = blocks[1].overview or {}
+            for _, alt in ipairs(whole_alts) do
+                if labels < MAX_LABELS then
+                    blocks[1].overview[#blocks[1].overview + 1] = alt
+                    labels = labels + 1
+                end
+            end
+        end
+    end
     local uncertain = {}
     for _, block in ipairs(blocks) do
         if block.uncertain or block.corrected then
@@ -1146,13 +1241,20 @@ local function serialize(env, blocks, tokens, offsets, focus, ages, cursor_sylla
             for j = page * MAX_ALTS + 1, math.min(#all, (page + 1) * MAX_ALTS) do
                 local alt = all[j]
                 -- 都带上起点：换词后焦点块可能变了，数字键要按备选自己的范围固定。
-                alts[#alts + 1] = { text = alt.text, share = alt.share, to = alt.to, from = alt.from or from }
+                alts[#alts + 1] = { text = alt.text, share = alt.share, to = alt.to,
+                                    from = alt.from or from, code = alt.code }
             end
             if pages > 1 then fields[1] = fields[1] .. "p" .. (page + 1) .. "/" .. pages end
             if current and current > 0 then fields[1] = fields[1] .. "h" .. ((current - 1) % MAX_ALTS + 1) end
         end
         for _, alt in ipairs(alts) do
-            fields[#fields + 1] = alt.from and field(alt.text, alt.share, alt.to, alt.from) or field(alt.text, alt.share, alt.to)
+            if alt.code then
+                fields[#fields + 1] = field(alt.text, alt.share, alt.to, alt.from or from, alt.code)
+            elseif alt.from then
+                fields[#fields + 1] = field(alt.text, alt.share, alt.to, alt.from)
+            else
+                fields[#fields + 1] = field(alt.text, alt.share, alt.to)
+            end
         end
         lines[#lines + 1] = table.concat(fields, "\t")
     end
@@ -1305,7 +1407,7 @@ local function apply_bounds(blocks, tokens, offsets)
                 local chosen = false
                 for k = p, q do chosen = chosen or blocks[k].pinned end
                 local same = q == p + 1 and blocks[p].last == middle - 1
-                if not chosen and not same then
+                if not chosen and (not same or blocks[p].text ~= entry.ltext or blocks[q].text ~= entry.rtext) then
                     for _ = p, q do table.remove(blocks, p) end
                     table.insert(blocks, p, { pinned = false, frozen = true, learned = true, first = middle, last = last, text = entry.rtext })
                     table.insert(blocks, p, { pinned = false, frozen = true, learned = true, first = first, last = middle - 1, text = entry.ltext })
@@ -1324,26 +1426,6 @@ local function apply_bounds(blocks, tokens, offsets)
         p = p + step
     end
     return table.concat(used)
-end
-
--- 开关 last_alts（默认关，issue #33）：最后一个词的备选，写进 nova_last_alts，由 nova_last_alts.lua 在
--- nova_lm_filter、nova_pairs_filter 之后放进树。GPT-2 会重选文字、合并人名，最后一块的范围不一定是这里的，
--- 所以从末尾往前 MAX_WORD_SYLLABLES 个起点各算一份（人名可以有四个字）。格式：首行是输入，之后每行 `起:止\t备选\t备选…`，
--- 备选的写法和树里的一样（文字、比例、止）。这里自己的最后一块排除它的文字，其余的不排除，由那边去掉。
-local function last_alts_property(env, tokens, offsets, blocks)
-    local lines = { env.engine.context.input }
-    local own = blocks[#blocks]
-    local stop = offsets[#tokens] + #tokens[#tokens]
-    for first = math.max(1, #tokens - MAX_WORD_SYLLABLES + 1), #tokens do
-        local block = { first = first, last = #tokens, text = "" }
-        if own and own.first == first and own.last == #tokens then block.text = own.text end
-        local fields = { offsets[first] .. ":" .. stop }
-        for _, alt in ipairs(alternatives(env, tokens, offsets, block)) do
-            fields[#fields + 1] = field(alt.text, alt.share, alt.to)
-        end
-        lines[#lines + 1] = table.concat(fields, "\t")
-    end
-    return table.concat(lines, "\n")
 end
 
 -- 返回 nova_tree 属性，以及要替换首选时的新候选。
@@ -1392,10 +1474,6 @@ local function build_tree(env, tokens, seg, cand, stop, partial)
     local grew = not same_input and not partial and stop == seg._end
     local tree = serialize(env, blocks, tokens, offsets, focus, block_ages(previous, grew and 1 or 0),
                            cursor_syllable, partial)
-    -- 有焦点时数字键选焦点块，不用另列。段不从输入开头起时（选了前半句）也不列。
-    if env.last_alts and not focus and seg._start == 0 then
-        context:set_property("nova_last_alts", last_alts_property(env, tokens, offsets, blocks))
-    end
     if not (next(pins) or env.tree_debug or top_text(blocks) ~= cand.text) then return tree end
     -- 待定音节也算在候选里，空格直接上屏补全结果。
     local replacement = Candidate("sentence", seg._start, stop, top_text(blocks), env.tree_debug and tree or "")
@@ -1589,10 +1667,20 @@ local function init(env)
     env.raw, env.raw_size = {}, 0
     env.alt, env.alt_prop, env.fuzzy_sig = {}, "", ""
     -- contextual_suggestions 打开时，翻译器按上一次上屏的文字调整分数（poet.h 的 ContextualWeighted），
-    -- 上屏后缓存里的分数就过期了，清掉。
-    env.commit = env.engine.context.commit_notifier:connect(function()
+    -- 上屏后缓存里的分数就过期了，清掉。Esc / 退格清空时同步清理，避免未上屏堆积拖慢 Lua GC。
+    local function clear_caches()
         env.cache, env.cache_size, env.weights, env.decoded = {}, 0, {}, {}
         env.raw, env.raw_size = {}, 0
+        env.valid, env.fixes = {}, {}
+        -- 上屏或清空输入后执行一次完整回收，及时释放跨键晋升到老年代的 C++ Translation/Candidate 句柄，
+        -- 活跃敲键期间保持仅做亚毫秒级步进回收。
+        collectgarbage("collect")
+    end
+    env.commit = env.engine.context.commit_notifier:connect(clear_caches)
+    env.update = env.engine.context.update_notifier:connect(function(ctx)
+        if ctx.input == "" and (env.raw_size > 0 or env.cache_size > 0) then
+            clear_caches()
+        end
     end)
     env.word_penalty = env.engine.schema.config:get_double("nova_sentences/word_penalty") or 0.0
     env.tree_enabled = env.engine.schema.config:get_bool("nova_tree/enabled") or false
@@ -1612,35 +1700,35 @@ local function func(input, env)
     -- 全拼补全打开时，才把末尾没打完的音节算进树。nova_qp_pend 由 nova_quanpin 写，
     -- 带上输入长度防止上一次输入的标记残留：`码长:输入长度:原始前缀`。
     local is_quanpin = context:get_option("quanpin")
-    -- 全拼补全默认关闭；打开后末尾没打完的音节才算进树。
-    local partial_enabled = is_quanpin and context:get_option("quanpin_partial")
-    local pend_len
-    if partial_enabled then
-        local marker = context:get_property("nova_qp_pend") or ""
-        local code_len, input_len = marker:match("^(%d+):(%d+):")
-        if code_len and tonumber(input_len) == #context.input then pend_len = tonumber(code_len) end
-    end
+    env.is_quanpin = is_quanpin
+    env.qp_raw = is_quanpin and (context:get_property("nova_qp_raw") or "") or nil
+    env.qp_map = is_quanpin and parse_qp_map(context:get_property("nova_qp_map")) or nil
+    env.seg_input = seg and context.input:sub(seg._start + 1, seg._end) or ""
     local tokens, pending, partial
     -- 只有拼音段出树。日期（orq、osj、oxq）这类由 recognizer 认出的段仍带 abc 标签，需排除 date。
     if seg and seg:has_tag("abc") and not seg:has_tag("date") then
-        tokens, pending, partial = syllables(context.input:sub(seg._start + 1, seg._end),
-                                            partial_enabled, pend_len)
+        tokens, pending, partial = syllables(context.input:sub(seg._start + 1, seg._end), false, nil)
     end
     local stop = seg and (partial and seg._end or seg._end - #(pending or ""))
-    -- 模糊音/补全变体：nova_quanpin 每次输入更新时写。
-    local alt_prop = context:get_property("nova_qp_alt") or ""
+    -- 模糊音/补全变体：全拼由 nova_quanpin 写入 nova_qp_alt（含待定音节补全），
+    -- 双拼（自然码及所有双拼插件）直接按标准 2 字节自然码 tokens 查 algebra 规则生成，
+    -- 保持 zrm 零转码、nova_qp_raw 状态表示完全不混淆。
+    local alt_prop, fuzzy_sig
+    if is_quanpin then
+        alt_prop = context:get_property("nova_qp_alt") or ""
+        fuzzy_sig = context:get_property("nova_qp_fuzzy") or ""
+    else
+        alt_prop, fuzzy_sig = quanpin.fuzzy_alts_for_tokens(context, tokens)
+        if (context:get_property("nova_qp_alt") or "") ~= alt_prop then
+            context:set_property("nova_qp_alt", alt_prop)
+        end
+    end
     if alt_prop ~= env.alt_prop then
         env.alt, env.alt_prop = parse_alt(alt_prop), alt_prop
     end
-    local fuzzy_sig = context:get_property("nova_qp_fuzzy") or ""
     if fuzzy_sig ~= env.fuzzy_sig or dicts.sync(context) then
         env.fuzzy_sig = fuzzy_sig
         env.cache, env.cache_size, env.weights, env.decoded = {}, 0, {}, {}
-    end
-    -- 开关 last_alts：每次先清掉上一次的备选，树建出来时由 build_tree 重写。关着时不碰这个属性。
-    env.last_alts = context:get_option("last_alts")
-    if (env.last_alts or (context:get_property("nova_last_alts") or "") ~= "") then
-        context:set_property("nova_last_alts", "")
     end
     -- 重新出候选就回到树，见 nova_tree_keys 的 list_open。
     if (context:get_property("nova_list") or "") ~= "" then context:set_property("nova_list", "") end
@@ -1748,6 +1836,7 @@ end
 
 local function fini(env)
     if env.commit then env.commit:disconnect() end
+    if env.update then env.update:disconnect() end
 end
 
 -- _syllables / _variants / _words_from / _decode / _build_tree 只给离线测试用。

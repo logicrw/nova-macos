@@ -1,6 +1,6 @@
 {
   "appVersion": "1.0.5.5",
-  "aux": {"id": "aux-flypy", "name": "小鹤形码", "table": "@TMP@/aux.tsv"},
+  "aux": {"id": "aux-flypy", "name": "小鹤形码", "table": "@TMP@/codes.tsv"},
   "hotkeys": {"focus": "alt", "letter": "shift", "resize": "comma", "syllable": "plain"},
   "layout": "flypy",
   "layoutChosen": true,

@@ -33,7 +33,20 @@ local function load_pinyin_map()
     return py2zrm
 end
 
+local function is_en_dict(dir)
+    local mf = io.open(dir .. "manifest.yaml", "rb")
+    if not mf then return false end
+    local text = mf:read("a") or ""
+    mf:close()
+    for line in text:gsub("\r", ""):gmatch("[^\n]+") do
+        local lang = line:match("^lang:%s*['\"]?([%w_-]+)['\"]?")
+        if lang then return lang == "en" end
+    end
+    return false
+end
+
 local function load_dir(dir, merged)
+    if is_en_dict(dir) then return end
     local f = io.open(dir .. "words.tsv", "r")
     if not f then return end
     local map = load_pinyin_map()

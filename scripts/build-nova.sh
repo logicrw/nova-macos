@@ -27,7 +27,7 @@ scripts/build-plugins-app.sh "$APP"
 # 词库由 scripts/wanxiang/setup-wanxiang.sh 生成，缓存在 .scratch/wanxiang；NOVA_DICT_DIR 可以换目录。
 # 不用万象语法模型（.gram，420 MB）：它只让整句多对约 0.6%。
 DICT="${NOVA_DICT_DIR:-.scratch/wanxiang}"
-# 辅助码插件（plugins/aux-*）的 aux.tsv 也在这里：核心内置保留自然码、小鹤、墨奇三种，其余在插件中心在线安装。
+# 辅助码插件（plugins/aux-*）的 codes.tsv 也在这里：核心内置保留自然码、小鹤、墨奇三种，其余在插件中心在线安装。
 AUX_SCHEMES="zrm flypy moqi"
 for f in nova_wx.dict.yaml nova_wx_jp.dict.yaml aux/nova_wx.base.txt $(for x in $AUX_SCHEMES; do echo "aux/nova_aux_$x.txt"; done); do
   [ -f "$DICT/$f" ] || { echo "没有词库 ${DICT}/${f}。先运行 scripts/wanxiang/setup-wanxiang.sh。"; exit 1; }
@@ -37,7 +37,7 @@ LM="${NOVA_LM_DIR:-nova-lm/model}"
 (cd "$SS" && rm -rf build bopomofo* cangjie5* luna_* pinyin.yaml stroke* terra_* zhuyin.yaml essay.txt ./*.gram \
   installation.yaml user.yaml lua nova_lm nova_aux nova_themes en_dicts nova_english.txt nova_shuangpin.txt plugins)
 cp nova-schema/nova.schema.yaml nova-schema/default.yaml nova-schema/symbols.yaml nova-schema/symbols.custom.yaml \
-  nova-schema/nova_lexicon.txt nova-schema/nova_quanpin.txt nova-schema/nova_rare.txt \
+  nova-schema/nova_lexicon.txt nova-schema/nova_quanpin.txt nova-schema/nova_rare.txt nova-schema/nova_word_readings.txt \
   "$DICT/nova_wx.dict.yaml" "$DICT/nova_wx_jp.dict.yaml" "$SS/"
 mkdir -p "$SS/lua" "$SS/nova_lm" "$SS/nova_aux" "$SS/nova_themes" "$SS/en_dicts"
 cp nova-schema/lua/*.lua "$SS/lua/"
@@ -50,9 +50,9 @@ cp nova-ui/themes/*.yaml "$SS/nova_themes/"
 python3 -I -c 'import lzma, sys; open(sys.argv[2], "wb").write(lzma.compress(open(sys.argv[1], "rb").read(), check=lzma.CHECK_CRC32, preset=9))' \
   "$DICT/aux/nova_wx.base.txt" "$SS/nova_aux/nova_wx.base.xz"
 # 内置插件（docs/plugins.md）：双拼插件整个在仓库的 plugins/ 里；辅助码插件在仓库里只有 manifest，
-# aux.tsv 从词库缓存放进去，再按文件内容写 files:。最后用和导入时一样的规则校验一遍，不过就不出包。
+# codes.tsv 从词库缓存放进去，再按文件内容写 files:。最后用和导入时一样的规则校验一遍，不过就不出包。
 cp -R plugins "$SS/plugins"
-for x in $AUX_SCHEMES; do cp "$DICT/aux/nova_aux_$x.txt" "$SS/plugins/aux-$x/aux.tsv"; done
+for x in $AUX_SCHEMES; do cp "$DICT/aux/nova_aux_$x.txt" "$SS/plugins/aux-$x/codes.tsv"; done
 python3 -I -B scripts/novaplugin.py seal "$SS"/plugins/aux-*
 python3 -I -B scripts/novaplugin.py check "$SS"/plugins/* --quanpin nova-schema/nova_quanpin.txt \
   --base "$DICT/aux/nova_wx.base.txt" > "$SS/../plugins-check.txt" \

@@ -12,7 +12,8 @@
 -- 不会和打字冲突；类别名以 o、u 开头的（/oe、/ue 这几组拉丁字母）和数字的（/1）因此没有 o 的入口。
 -- orq、osj、oxq 先出日期时间，后面接 /rq、/sj、/xq 的符号。obq 先出 emoji，见 EMOJI。
 
-local english = require("nova_english")
+local ok_en, english = pcall(require, "nova_english")
+if not ok_en then english = nil end
 
 local PHRASE_FILE = "nova_phrases.txt"
 local CHECK_SECONDS = 2
@@ -80,11 +81,15 @@ end
 
 local function load_phrases(env)
     local now = os.time()
-    if env.checked and now - env.checked < CHECK_SECONDS then return end
+    local ctx = env.engine and env.engine.context
+    local force = ctx and (ctx:get_property("nova_phrases_reload") or "") ~= ""
+    if force then ctx:set_property("nova_phrases_reload", "") end
+    if not force and env.checked and now - env.checked < CHECK_SECONDS then return end
     env.checked = now
     local file = io.open(env.path, "r")
     local content = file and file:read("a") or ""
     if file then file:close() end
+    content = content:gsub("^\xef\xbb\xbf", "")
     if content == env.content then return end
     env.content = content
     env.phrases = parse_phrases(content)
@@ -106,6 +111,7 @@ local function load_plugin_phrases(env)
             if file then
                 local content = file:read("a") or ""
                 file:close()
+                content = content:gsub("^\xef\xbb\xbf", "")
                 for code, list in pairs(parse_phrases(content)) do
                     local dst = env.plugin_phrases[code]
                     if not dst then dst = {}; env.plugin_phrases[code] = dst end
@@ -155,14 +161,166 @@ local function load_symbols(config)
     return symbols
 end
 
+-- 支持动态模板占位符（供用户自定义短语和 phrase 插件自定义日期/时间/星期格式）：
+-- {{date}} (YYYY-MM-DD), {{date_cn}} (YYYY年M月D日), {{time}} (HH:MM), {{time_sec}} (HH:MM:SS),
+-- {{weekday}} (星期X), {{year}}, {{month}}, {{day}}, {{timestamp}}
+local function expand_template(text, now)
+    if not text:find("{{", 1, true) then return text end
+    local t = os.date("*t", now or os.time())
+    local w = WEEKDAYS[t.wday] or ""
+    local map = {
+        date = string.format("%04d-%02d-%02d", t.year, t.month, t.day),
+        date_cn = string.format("%d年%d月%d日", t.year, t.month, t.day),
+        time = string.format("%02d:%02d", t.hour, t.min),
+        time_sec = string.format("%02d:%02d:%02d", t.hour, t.min, t.sec),
+        weekday = "星期" .. w,
+        year = string.format("%04d", t.year),
+        month = string.format("%02d", t.month),
+        day = string.format("%02d", t.day),
+        timestamp = tostring(now or os.time()),
+    }
+    return (text:gsub("{{([%w_]+)}}", function(k) return map[k] or ("{{" .. k .. "}}") end))
+end
+
+local function strip_yaml_comment_safe(line)
+    local out = {}
+    local quote = nil
+    local bracket_depth = 0
+    local prev = " "
+    for i = 1, #line do
+        local c = line:sub(i, i)
+        if quote then
+            if c == "\\" and i < #line then
+                out[#out + 1] = c
+            elseif c == quote then
+                quote = nil
+            end
+        elseif c == '"' or c == "'" then
+            quote = c
+        elseif c == "[" then
+            bracket_depth = bracket_depth + 1
+        elseif c == "]" and bracket_depth > 0 then
+            bracket_depth = bracket_depth - 1
+        elseif c == "#" and bracket_depth == 0 and (prev == " " or prev == "\t" or i == 1) then
+            break
+        end
+        out[#out + 1] = c
+        prev = c
+    end
+    return (table.concat(out):gsub("[ \t]+$", ""))
+end
+
+local function unquote_yaml(s)
+    s = s:match("^%s*(.-)%s*$") or ""
+    if #s >= 2 then
+        local f, l = s:sub(1, 1), s:sub(-1, -1)
+        if (f == '"' and l == '"') or (f == "'" and l == "'") then
+            return s:sub(2, -2)
+        end
+    end
+    return s
+end
+
+local function split_yaml_flow_list(inner)
+    local items, buf, quote = {}, {}, nil
+    for i = 1, #inner do
+        local c = inner:sub(i, i)
+        if quote then
+            if c == quote then quote = nil end
+            buf[#buf + 1] = c
+        elseif c == '"' or c == "'" then
+            quote = c
+            buf[#buf + 1] = c
+        elseif c == "," then
+            local s = unquote_yaml(table.concat(buf))
+            if s ~= "" then items[#items + 1] = s end
+            buf = {}
+        else
+            buf[#buf + 1] = c
+        end
+    end
+    local last = unquote_yaml(table.concat(buf))
+    if last ~= "" then items[#items + 1] = last end
+    return items
+end
+
+local function load_plugin_symbols(env)
+    local ctx = env.engine and env.engine.context
+    local dirs = ctx and ctx:get_property("nova_punct_dirs") or ""
+    local gen = ctx and ctx:get_property("nova_plugins_gen") or ""
+    local stamp = gen .. "\n" .. dirs
+    if stamp == env.punct_stamp then return end
+    env.punct_stamp = stamp
+    env.plugin_symbols = {}
+    if dirs == "" then return end
+    for dir in dirs:gmatch("[^\r\n]+") do
+        if dir ~= "" then
+            local path = dir:match("[/\\]$") and dir or (dir .. "/")
+            local f = io.open(path .. "symbols.yaml", "rb")
+            if f then
+                local content = f:read("a") or ""
+                f:close()
+                content = content:gsub("^\xef\xbb\xbf", "")
+                local cur_code = nil
+                for raw in content:gsub("\r", ""):gmatch("[^\n]+") do
+                    local line = strip_yaml_comment_safe(raw)
+                    local trimmed = line:match("^%s*(.-)%s*$") or ""
+                    if trimmed ~= "" then
+                        local indent = #(line:match("^(%s*)") or "")
+                        if indent == 0 then
+                            cur_code = nil
+                            local colon = trimmed:find(":", 1, true)
+                            if colon then
+                                local key = unquote_yaml(trimmed:sub(1, colon - 1))
+                                local val = trimmed:sub(colon + 1):match("^%s*(.-)%s*$") or ""
+                                local cat = key:match("^/([a-z]+)$")
+                                if cat and #cat <= 16 and not cat:match("^[ou]") then
+                                    local code = "o" .. cat
+                                    local list = env.plugin_symbols[code]
+                                    if not list then list = {}; env.plugin_symbols[code] = list end
+                                    if val == "" then
+                                        cur_code = code
+                                    else
+                                        local inner = val:match("^%[(.*)%]$")
+                                        if inner then
+                                            for _, s in ipairs(split_yaml_flow_list(inner)) do
+                                                list[#list + 1] = s
+                                            end
+                                        else
+                                            local s = unquote_yaml(val)
+                                            if s ~= "" then list[#list + 1] = s end
+                                        end
+                                    end
+                                end
+                            end
+                        elseif cur_code then
+                            local item = trimmed:match("^%-%s*(.+)$")
+                            if item then
+                                local s = unquote_yaml(item)
+                                if s ~= "" then
+                                    local list = env.plugin_symbols[cur_code]
+                                    list[#list + 1] = s
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 local function init(env)
     env.path = rime_api.get_user_data_dir() .. "/" .. PHRASE_FILE
     env.phrases = {}
     env.plugin_phrases = {}
+    env.plugin_symbols = {}
     env.plugin_stamp = nil
+    env.punct_stamp = nil
     env.symbols = load_symbols(env.engine.schema.config)
     load_phrases(env)
     load_plugin_phrases(env)
+    load_plugin_symbols(env)
 end
 
 local function func(input, seg, env)
@@ -178,13 +336,22 @@ local function func(input, seg, env)
     if not seg:has_tag("abc") then return end
     load_phrases(env)
     load_plugin_phrases(env)
+    load_plugin_symbols(env)
     local symbols = env.symbols[input] or {}
-    -- 中英混输开着时，ok、on、of、os 这类英文词不出单字母符号表（ok 是 /k 的 ḱ ǩ…），off 不出 /ff（ﬀ），让英文当首选。
-    -- 这些符号仍可以用 /k、/ff 打出来。
-    if (#input == 2 or input == "off") and env.engine.context:get_option("english") and english.has(input) then symbols = {} end
+    local plugin_syms = env.plugin_symbols[input] or {}
+    -- 插件符号表凡与英文词撞码（如 /pen -> open、/k -> ok）一律让位（不论中英混输开关状态）；
+    -- 中英混输开着时，ok、on、of、os、off 这类英文词也不出内置符号表。
+    if english and english.has(input) then
+        plugin_syms = {}
+        if env.engine.context:get_option("english") and (#input == 2 or input == "off") then
+            symbols = {}
+        end
+    end
+    local now = os.time()
     local seen = {}
-    for _, texts in ipairs({ env.phrases[input] or {}, env.plugin_phrases[input] or {}, symbols }) do
-        for _, text in ipairs(texts) do
+    for _, texts in ipairs({ env.phrases[input] or {}, env.plugin_phrases[input] or {}, plugin_syms, symbols }) do
+        for _, raw_text in ipairs(texts) do
+            local text = expand_template(raw_text, now)
             if not seen[text] then
                 seen[text] = true
                 local cand = Candidate("nova_phrase", seg.start, seg._end, text, "")

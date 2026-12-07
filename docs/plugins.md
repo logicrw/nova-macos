@@ -1,15 +1,15 @@
 # Nova 插件格式（设计稿）
 
-状态：双拼方案、辅助码、形码、词库、主题、键位映射、短语、Lua 钩子、拼写规则以及第三方语言模型（`1.0.6`）均已定义并实现统一校验；全类型插件均支持可选 `README.md`。和设计稿不同、或设计稿没写到的地方，见文末「实现说明」。
+状态：全部 11 种插件类型——双拼方案（`shuangpin`）、辅助码（`aux`）、形码（`table`）、词库（`dict`）、主题（`theme`）、键位映射（`keymap`）、短语（`phrase`）、Lua 钩子（`hook`）、拼写规则（`algebra`）、符号与标点（`punct`）以及第三方语言模型（`model`，`1.0.6`）——均已定义并实现统一校验；全类型插件均支持可选 `README.md`。和设计稿不同、或设计稿没写到的地方，见文末「实现说明」。
 
 | 版本 | 插件类型 |
 |---|---|
-| 1.0.5.5 | 双拼方案、辅助码、形码方案（`table`）、词库（`dict`）、主题（`theme`）、键位映射（`keymap`）、短语（`phrase`）、Lua 钩子（`hook`）、拼写规则（`algebra`） |
-| 1.0.6 | 第三方语言模型（`model`）、全类型插件可选 `README.md`、独立插件管理器窗口 |
+| 1.0.5.5 | 双拼方案（`shuangpin`）、辅助码（`aux`）、形码方案（`table`）、词库（`dict`）、主题（`theme`）、键位映射（`keymap`）、短语（`phrase`）、Lua 钩子（`hook`）、拼写规则（`algebra`） |
+| 1.0.6 | 第三方语言模型（`model`）、符号与标点（`punct`）、全类型插件可选 `README.md`、独立插件管理器窗口 |
 
 ## 原则
 
-1. **数据插件只是数据，钩子插件受严格沙盒限制。** 除 `hook` 外的插件里只有码表、配置、模型文件和一份 `manifest.yaml`，不能带 Lua、脚本或可执行文件，导入时发现就拒绝。`hook` 插件只能带 `hook.lua`，运行在严格限制指令数（每次调用上限 25,000 条指令）且无 OS / IO 访问权限的 Lua 沙盒中，导入时静态扫描禁止引用危险全局符号。
+1. **数据插件只是数据，钩子插件受严格沙盒限制。** 除 `hook` 外的 10 种插件里只有码表、配置、模型文件和一份 `manifest.yaml`，不能带 Lua、脚本或可执行文件，导入时发现就拒绝。`hook` 插件只能带 `hook.lua`，运行在严格限制配额（每次调用上限 50,000 条累计指令、256 次宿主调用、64 次词典查询）、受限只读 `ctx` 与 `Candidate` 代理且无 OS / IO 访问权限的 Lua 沙盒中，导入时静态扫描禁止引用危险全局符号。
 2. **内置方案也是插件。** 现有的 5 种打法、3 种辅助码，以及从万象继承的方案，都按同一格式打包进 app，和用户导入的走同一套代码。以后加方案不用改代码。
 3. **两个平台同一格式。** 同一个插件文件夹在 macOS 和 Windows 上都能导入。
 4. **第三方模型由用户自担风险。** Nova 不限制模型的大小和速度。导入时提示风险，由用户决定。
@@ -26,19 +26,37 @@
 ## manifest.yaml
 
 ```yaml
-id: shouda              # 小写字母、数字、- 和 _，全局唯一
-type: shuangpin         # shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model
+id: shouda              # 小写字母、数字、- 和 _，全局唯一（quanpin 保留）
+type: shuangpin         # shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model | punct
 name: 首道双拼           # 设置里显示的名字
 version: 1.0.0
 author: 某某
 license: CC-BY-4.0      # 写进设置的插件详情；模型插件导入时显示
+description: 一句话简介  # 可选
 homepage: https://…     # 可选
 source: rime-wanxiang v18.2.1   # 可选：数据来源
-min_nova: 1.0.5.5       # 可选：最低 Nova 版本
+min_nova: 1.0.6         # 可选：最低 Nova 版本
+api_version: 2          # 可选：1 或 2
 files:                  # 插件里的每个文件和它的 SHA-256。不在列表里的文件导入时拒绝
   keys.tsv: 3f2a…
   README.md: 9a1c…      # 可选：插件说明文档（UTF-8，不超过 256 KB）
 ```
+
+**顶层字段白名单（未知字段一律拒绝）：**
+- 通用必填：`id`、`type`、`name`、`version`、`author`、`license`、`files`
+- 通用可选：`description`、`homepage`、`source`、`min_nova`、`api_version`（`1` | `2`）、`settings`
+- 按 `type` 允许的专属字段：
+  - `shuangpin`：`semicolon`、`keymap`、`unreachable`
+  - `aux`：`label`
+  - `table`：`max_code_len`、`alphabet`、`delimiter`
+  - `dict`：`lang`（`zh` | `en`，默认 `zh`）
+  - `theme`：`appearance`（`light` | `dark`）
+  - `keymap`：`bindings`
+  - `hook`：`priority`（`-1000..1000`）、`hook_point`、`capabilities`（`clear_composition`、`override_empty_tree`）
+  - `algebra`：`mode`（`append` | `replace`，默认 `append`）
+  - `model`：`arch`、`role`、`tokenizer`、`context`、`tau`、`repick_tau`、`reranker_weight`、`eval`、`charmap`、`rare`
+  - `phrase`、`punct`：无额外顶层字段。
+- 缩进仅允许 0 或 2 个空格，禁止使用 Tab。
 
 `type` 不同，必须有的文件也不同，见下面各节。
 
@@ -90,7 +108,7 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
 
 和现在内置的自然码、小鹤、墨奇三张表格式一样（`scripts/wanxiang/aux_tables.py aux` 的输出）。
 
-**`aux.tsv`**：每行 `<字>\t<辅助码>`，几个辅助码用逗号隔开。
+**`codes.tsv`**：每行 `<字>\t<辅助码>`，几个辅助码用逗号隔开（避开 Windows 保留设备名 `AUX`）。
 
 ```
 你	re
@@ -110,24 +128,52 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
 
 **全拼也能用辅助码。** 设置的帮助页单独写一节，例子用全拼（`niRE`、`` ni`re `` 都是「你」）。
 
+## 词库插件（`type: dict`）
+
+- 必须包含 `words.tsv`：UTF-8 文本，空行和 `#` 开头注释行忽略，至少 1 条有效词条。
+- 可选清单字段：`lang`（`zh` 或 `en`，默认 `zh`）：
+  - `lang: zh`：每行 `<词>\t<空格分隔小写拼音>[\t<非负整数权重>]`，字数须与音节数一致。
+  - `lang: en`：每行 `<英文单词>[\t<非负整数权重>]`，单词匹配 `^[A-Za-z][A-Za-z0-9'.-]{0,63}$`。
+
 ## 主题插件（`type: theme`）
 
-- 必须包含 `theme.yaml`：非空 UTF-8 YAML 文件，且包含 `name:` 字段。
+- 必须包含 `theme.yaml`：非空 UTF-8 YAML 文件，禁止 Tab 缩进与未知字段，且必须包含 `name:` 字段。
+- `theme.yaml` 允许的顶层与子层字段：
+  - 顶层：`version`、`name`（必填）、`author`、`appearance`（`light` | `dark`）、`font`、`shape`、`colors`。
+  - `font`：`face`、`mono`、`size`。
+  - `shape`：`card_radius`、`chip_radius`、`edge`、`chip_padding`、`column_gap`、`row_height`、`chip_height`。
+  - `colors`：`blue`、`purple`、`orange`、`green`、`chip_text`、`focus`、`focus_text`、`alt_fill`、`alt_hover`、`card`、`text`、`dim`、`share`、`branch`。
+- 可选清单字段：`appearance`（`light` | `dark`）。
 
 ## 键位映射插件（`type: keymap`）
 
-- 必须包含 `keys.yaml`：非空 UTF-8 YAML 文件。
+- 必须包含 `keys.yaml`：非空 UTF-8 YAML 文件，**禁止使用 Tab 缩进**。
 - 支持预设覆盖（`letter`、`syllable`、`focus`、`resize`）和 `bindings:` 自定义按键绑定（`<按键>: <动作>[:<方向>]`）。
-- 支持的 `bindings` 动作：
+- 支持的 15 种 `bindings` 动作：
   - `letter`（`±1`，逐字母移动光标）
   - `syllable`（`±1`，按音节移动光标）
-  - `focus`（`±1`，切换焦点词块）
+  - `focus`（`±1`，切换焦点词块，拼音/形码均生效）
   - `resize`（`±1`，伸缩焦点词块）
   - `toggle_ascii`（中/英文切换）
   - `toggle_punct`（中/英文标点切换）
   - `toggle_full_shape`（全/半角切换）
   - `page`（`-1` 上一页 / `1` 下一页）
   - `select_char`（以词定字：`-1` 首字 / `1` 末字）
+  - `commit`（上屏当前首选）
+  - `select_num`（`1..9`，按序号选备选）
+  - `delete_word`（删词/遗忘用户偏好）
+  - `home` / `end`（光标移到句首 / 句尾）
+  - `cycle_alt`（`±1`，在焦点块备选中上下循环）
+- **`bindings:` 按键安全规则**：
+  - 所有可打印按键（字母、数字、标点符号）以及 `space`、`enter`、`backspace`、`tab`、`escape` **必须**包含 `ctrl` 或 `alt` 修饰键；
+  - **拒绝**仅带 `shift` 的修饰组合（例如 `shift+space`、`shift+a`）；
+  - 功能键 `f1`–`f12` 允许不带修饰键裸绑；
+  - 插件绑定默认仅在**输入中（composing）**生效；`toggle_ascii`、`toggle_punct`、`toggle_full_shape` 在**空闲态**仅功能键（`f1`–`f12`）或双修饰键组合（`ctrl+alt`、`ctrl+shift`、`alt+shift`）生效，单修饰键组合空闲时不触发以免拦截系统快捷键；
+  - `keys.yaml` 禁止使用 Tab 缩进。
+
+## 符号与标点插件（`type: punct`）
+
+- 必须包含 `symbols.yaml`：UTF-8 YAML 文件，至少 1 条 `/<小写分类>: <符号或列表>` 映射（例如 `'/fh': ["§", "#", "※"]`），键名须匹配 `^/[a-z]{1,16}$` 且**不能以 `o` 或 `u` 开头**（禁止 `/o...`、`/u...`），通过 `o<分类>` 触发，热加载免重启。
 
 ## 短语插件（`type: phrase`）
 
@@ -135,15 +181,18 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
 
 ## Lua 钩子插件（`type: hook`）
 
-- 必须包含 `hook.lua`：UTF-8 Lua 文件，返回一个包含可选回调（`on_key`、`on_translate`、`on_filter`、`on_commit`）的表。
-- **沙盒与静态扫描规则：**
-  - 运行时在 `nova_hooks.lua` 的严格沙盒中执行：仅暴露安全标准库子集与只读 `nova` 表（`id`、`dir`、`read_file`），无 OS / IO 访问权限，且每次调用受 25,000 条指令上限保护，超时或报错即禁用。
+- 必须包含 `hook.lua`：UTF-8 Lua 文件，返回一个包含可选回调（`on_key`、`on_translate`、`on_filter`、`on_commit`、`on_idle`）的表。
+- 可选清单字段：`priority`（`-1000..1000` 整数，默认 `0`，数值越大越先执行）、`hook_point`（限定挂载回调名，支持列表或逗号分隔字符串）、`api_version`（`1` 或 `2`，默认 `2`）、`capabilities`（显式能力声明：`clear_composition`、`override_empty_tree`）、`settings`（可视化设置项）。
+- **沙盒与红线强制规则：**
+  - 运行时在 `nova_hooks.lua` 的严格沙盒中执行：仅暴露安全标准库子集、只读 `nova` 表（`id`、`dir`、`read_file`、`settings`、`get_setting`、`storage`、`lookup`、`lookup_pinyin`、`layout`、`sp_to_zrm`、`sp_initial`、`sp_keys`、`commit_text`、`clear_composition`、`request_idle`、`is_idle`、`set_alt_gate`、`alt_gate_allow`、`services`、`tree`、`now_ms`、`random`）与只读 `ctx`、`Candidate` 代理，禁止直接写 `ctx.input` / `ctx:set_property` / `ctx:clear` 或修改候选对象字段；存在 `nova_tree` 时严禁篡改 `cands[1]` 首选整句，无 OS / IO 访问权限。
+  - `nova.now_ms()`：单调毫秒，只能用于计算间隔，不可持久化（宿主机使用单调时钟，回退环境从首次调用起相对计数，严禁当作墙钟时间戳写入 `nova.storage`）。
+  - 每次回调调用受 **50,000 条累计指令上限**、**256 次宿主调用上限**与 **64 次词典查询上限**保护，超时、超配额或报错即在本代内禁用。沙盒内 `string.rep` / `:rep()` 单次输出上限为 **65,536 字节**（64 KiB），仅限制 `string.rep` 本身，并非 Lua 分配器级全局内存上限。
   - 导入校验时对 `hook.lua` 做静态扫描，若在注释与字符串之外引用了禁止的全局符号（`os.`、`io.`、`package.`、`debug.`、`require(`、`dofile(`、`loadfile(`），直接拒绝导入。
   - 插件内仍禁止包含除 `hook.lua` 之外的 `.lua` 或其他脚本/可执行文件。
 
 ## 拼写规则插件（`type: algebra`）
 
-为全拼（`quanpin`）提供自定义模糊音 / 拼写规则，启用后在 `nova_quanpin.lua` 中与内置 `fuzzy_*` 开关协同生效（内置默认关闭）。
+为全拼（`quanpin`）和全部双拼方案（自然码、小鹤、微软、搜狗及双拼插件）提供自定义模糊音 / 拼写规则。支持可选清单字段 `mode: append`（默认）或 `mode: replace`（覆盖之前加载的规则）。
 
 - 必须包含 `rules.tsv`：UTF-8 文本，空行和 `#` 开头注释行忽略，至少 1 条有效规则。
 - 每行格式：`<kind>\t<from>\t<to>[\t<cost>]`
@@ -253,7 +302,7 @@ eval:                    # 可选：作者自报的 nova-eval 成绩，导入时
 代码：`sources/NovaPlugins.swift`（manifest、校验、导入）、`sources/NovaPluginsView.swift`（「插件」页、迁移）、
 `scripts/novaplugin.py`（同一套校验，给 nova-plugins 的 CI 用；`seal` 写 `files:`，`pack` 打 `.novaplugin`）、
 `scripts/shuangpin_table.py`（生成双拼插件的 keys.tsv）。内置插件的源在仓库的 `plugins/`；辅助码插件在仓库里只有
-manifest，`aux.tsv` 由 `scripts/build-nova.sh` 从词库缓存放进去再 `seal`，打包前用同一套规则校验。
+manifest，`codes.tsv` 由 `scripts/build-nova.sh` 从词库缓存放进去再 `seal`，打包前用同一套规则校验。
 
 **id。** 双拼和辅助码共用一个 id 空间（文件夹都是 `plugins/<id>/`），而「同名」迁移会让小鹤、自然码两边撞名，
 所以辅助码插件一律以 `aux-` 开头：`aux-zrm`、`aux-flypy`、`aux-moqi`、`aux-hanxin`、`aux-tiger`、`aux-wubi`、
@@ -317,10 +366,10 @@ lua 没有 `nova_layout_dir` 时也在这里找）。校验是 `include/NovaPlug
 - Lua 同 macOS（`nova_quanpin.lua`、`nova_raw_keys.lua`），前端按选中的插件设 `nova_layout`、`nova_plugins_gen`，
   并把 `zrm`、`quanpin`、`flypy`、`mspy`、`sogou` 开关设对；还在用 `nova_shuangpin.txt` 的地方改读插件。
 - 按 `NovaPlugins.swift` 的规则写一份 C++/C# 校验（或调用 `novaplugin.py`）；辅助码的覆盖率要用 `nova_wx.base` 词条表。
-- 换辅助码时按插件的 `aux.tsv` 生成词库（现在读的是 `nova_aux/<方案>.txt`）。
+- 换辅助码时按插件的 `codes.tsv` 生成词库（现在读的是 `nova_aux/<方案>.txt`）。
 - 设置里的插件页、`.novaplugin` 文件关联（`WeaselDeployer.exe /importplugin`）和同样的两步迁移。
 - 开关语义和 macOS 一样：同样的默认开列表，只记用户动过的开关，导入时打开，关了的不出现在输入方式里，
   正在用的关不掉；辅助码选择并进「输入方式」页，「管理插件…」跳到插件页。
 - 托盘菜单的「双拼键位图」窗口：按上面「键位图」一节的规则从 keys.tsv 推（内置的也一样，manifest 里没有 keymap）。
-- 选项里加两个开关，设 Rime 选项 `sp_abbrev`（双拼简拼）和 `last_alts`（始终列出最后一个词的备选），默认关；安装包要带上 `lua/nova_last_alts.lua`。自然码打开 `sp_abbrev` 时要有 `plugins/zrm/keys.tsv`。
+- 增强功能（双拼简拼、末尾声母简拼、始终列出末词备选等）已迁入官方插件市场，本体不再维护 `sp_abbrev` / `last_alts` 开关。
 - 设置里加「关于」页，内容同 macOS（版本、nova-update、仓库链接、QQ 群、许可、致谢），不联网。

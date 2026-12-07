@@ -4,7 +4,7 @@
 # - 词库：rime-wanxiang 的 zrm-fuzhu 版（自然码辅助码），用 wx2nova.py 转成 nova_wx.dict.yaml
 #   和简拼表 nova_wx_jp.dict.yaml（全拼的简拼用，主词典引入它）
 # - 换辅助码用的数据（aux/）：不带辅助码的词条表 nova_wx.base.txt，和每种辅助码一张「字 → 辅助码」表
-#   （nova_aux_<方案>.txt，scripts/build-nova.sh 放进内置的辅助码插件 plugins/aux-<方案>/aux.tsv）。
+#   （nova_aux_<方案>.txt，scripts/build-nova.sh 放进内置的辅助码插件 plugins/aux-<方案>/codes.tsv）。
 #   用户在设置里换辅助码时，app 用它们在本机重新生成词库（见 aux_tables.py、sources/NovaAuxGen.swift）。
 #   自然码、小鹤、墨奇用 v18.1.8；汉心、虎码、五笔、首右、首右+、万象是后来加的，用 v18.2.1。
 #   v18.2.1 各版的词条表彼此一样，但和 v18.1.8 不同；辅助码表只跟字有关，自然码的两版逐字相同，

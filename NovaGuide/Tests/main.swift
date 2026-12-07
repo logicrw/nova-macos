@@ -113,7 +113,7 @@ for step in doc.steps {
 
 // 辅助码表：只读要用的字，取第一个码。
 let aux = GuideAux(name: "小鹤形码", tsv: "你\tri,rn\n好\tnz\n诗\tyt\n", wanted: ["你", "诗"])
-equal(aux.codes, ["你": "ri", "诗": "yt"], "aux.tsv")
+equal(aux.codes, ["你": "ri", "诗": "yt"], "codes.tsv")
 equal(text("flypy", aux: aux).plain("{keys:shi}{aux:诗}"), "uiYT", "小鹤双拼 + 小鹤形码")
 equal(GuideText.auxChars(in: doc), ["你", "诗"], "文案里用到的辅助码字")
 
@@ -122,7 +122,7 @@ do {
   let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("guide-test-\(getpid())")
   try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: tmp) }
-  try! "你\tri,rn\n诗\tyt\n".write(to: tmp.appendingPathComponent("aux.tsv"), atomically: true, encoding: .utf8)
+  try! "你\tri,rn\n诗\tyt\n".write(to: tmp.appendingPathComponent("codes.tsv"), atomically: true, encoding: .utf8)
   let fixture = try! String(contentsOf: root.appendingPathComponent("NovaGuide/Tests/context.json"), encoding: .utf8)
     .replacingOccurrences(of: "@PLUGINS@", with: plugins.path).replacingOccurrences(of: "@TMP@", with: tmp.path)
   let file = tmp.appendingPathComponent("context.json")

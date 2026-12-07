@@ -453,13 +453,164 @@ function M.seg(segmentation, env)
     return true
 end
 
+local hotkeys = require("nova_hotkeys")
+
+local function idle_toggle_allowed(key)
+    return (key.keycode >= 0xffbe and key.keycode <= 0xffc9)
+        or (key:ctrl() and key:alt())
+        or (key:ctrl() and key:shift())
+        or (key:alt() and key:shift())
+end
+
 -- Processor: 处理形码按键、分号断码、英文混输与 Tab 选词块。
 function M.keys(key, env)
-    if key:release() or key:ctrl() or key:alt() or key:super() then return 2 end
+    if key:release() or key:super() then return 2 end
     local ctx = env.engine.context
-    if ctx:get_option("ascii_mode") then return 2 end
     local st = state_for(ctx)
     if not st then return 2 end
+
+    -- 支持 keymap 插件自定义动作（中英/标点/全角切换、上屏、焦点切换、选字、删词、Home/End、循环备选、翻页），在形码模式下全部生效。
+    local hk_act, hk_step = hotkeys.action(key, ctx)
+    if hk_act == "toggle_ascii" and (ctx:is_composing() or idle_toggle_allowed(key)) then
+        ctx:set_option("ascii_mode", not ctx:get_option("ascii_mode"))
+        return 1
+    elseif hk_act == "toggle_punct" and (ctx:is_composing() or idle_toggle_allowed(key)) then
+        ctx:set_option("ascii_punct", not ctx:get_option("ascii_punct"))
+        return 1
+    elseif hk_act == "toggle_full_shape" and (ctx:is_composing() or idle_toggle_allowed(key)) then
+        ctx:set_option("full_shape", not ctx:get_option("full_shape"))
+        return 1
+    elseif hk_act and ctx:is_composing() and not ctx:get_option("ascii_mode") then
+        local raw_cur = ctx.input
+        local groups = blocks(st, raw_cur)
+        local focus_cur = get_focus(ctx)
+        if hk_act == "commit" then
+            ctx:commit()
+            return 1
+        elseif hk_act == "home" then
+            ctx:set_property("nova_table_focus", "")
+            ctx.caret_pos = 0
+            ctx:refresh_non_confirmed_composition()
+            return 1
+        elseif hk_act == "end" then
+            ctx:set_property("nova_table_focus", "")
+            ctx.caret_pos = #raw_cur
+            ctx:refresh_non_confirmed_composition()
+            return 1
+        elseif hk_act == "focus" and groups and #groups > 0 then
+            local backwards = (hk_step or 1) < 0
+            local f = focus_cur == 0 and (backwards and #groups or 1) or ((focus_cur - 1 + (backwards and -1 or 1)) % #groups + 1)
+            local start_f = f
+            while groups[f].literal do
+                f = (f - 1 + (backwards and -1 or 1)) % #groups + 1
+                if f == start_f then return 1 end
+            end
+            ctx:set_property("nova_table_focus", tostring(f))
+            ctx:refresh_non_confirmed_composition()
+            return 1
+        elseif hk_act == "page" then
+            local open = ctx:get_property("nova_list") == raw_cur
+            if (hk_step or 1) > 0 and not open then
+                ctx:set_property("nova_list", raw_cur)
+                return 1
+            elseif (hk_step or 1) < 0 and open then
+                ctx:set_property("nova_list", "")
+                return 1
+            end
+            return 2
+        elseif hk_act == "select_char" and groups and #groups > 0 then
+            local target = (focus_cur > 0 and groups[focus_cur]) or groups[1]
+            local text = target and target.choices and target.choices[1] and target.choices[1].text or target.text
+            if text and text ~= "" then
+                local ch
+                if (hk_step or 1) < 0 then
+                    local next_off = utf8.offset(text, 2)
+                    ch = next_off and text:sub(1, next_off - 1) or text
+                else
+                    local last_off = utf8.offset(text, -1)
+                    ch = last_off and text:sub(last_off) or text
+                end
+                if ch and ch ~= "" then
+                    env.engine:commit_text(ch)
+                    ctx:clear()
+                    return 1
+                end
+            end
+        elseif hk_act == "select_num" and groups and #groups > 0 and hk_step and hk_step >= 1 and hk_step <= 9 then
+            if focus_cur > 0 then
+                local b = groups[focus_cur]
+                local selected = b and b.choices and b.choices[hk_step]
+                if selected then
+                    local p = pins(ctx)
+                    p[b.first] = { code = b.code, text = selected.text }
+                    save_pins(ctx, p)
+                    local id_key = b.code .. "\t" .. selected.text
+                    st.learned[id_key] = (st.learned[id_key] or 0) + 1
+                    st.option_cache[b.code] = nil
+                    st.option_cache[b.code .. st.delim] = nil
+                    save_choices(st.id, st.learned)
+                end
+                ctx:set_property("nova_table_focus", "")
+                ctx:refresh_non_confirmed_composition()
+                return 1
+            elseif #groups == 1 and not groups[1].literal and #groups[1].choices > 1 then
+                local b = groups[1]
+                local selected = b.choices[hk_step + 1]
+                if selected then
+                    local id_key = b.code .. "\t" .. selected.text
+                    st.learned[id_key] = (st.learned[id_key] or 0) + 1
+                    st.option_cache[b.code] = nil
+                    st.option_cache[b.code .. st.delim] = nil
+                    save_choices(st.id, st.learned)
+                    env.engine:commit_text(selected.text)
+                    ctx:clear()
+                end
+                return 1
+            end
+        elseif hk_act == "cycle_alt" and groups and focus_cur > 0 then
+            local b = groups[focus_cur]
+            if b and b.choices and #b.choices > 1 then
+                local p = pins(ctx)
+                local cur_text = (p[b.first] and p[b.first].text) or b.choices[1].text
+                local cur_i = 1
+                for idx, ch in ipairs(b.choices) do
+                    if ch.text == cur_text then cur_i = idx; break end
+                end
+                local next_i = (cur_i - 1 + ((hk_step or 1) < 0 and -1 or 1)) % #b.choices + 1
+                p[b.first] = { code = b.code, text = b.choices[next_i].text }
+                save_pins(ctx, p)
+                ctx:refresh_non_confirmed_composition()
+                return 1
+            end
+        elseif hk_act == "delete_word" and groups and #groups > 0 then
+            local b = (focus_cur > 0 and groups[focus_cur]) or groups[1]
+            if b and b.choices and b.choices[1] then
+                local p = pins(ctx)
+                local target_text = (p[b.first] and p[b.first].code == b.code and p[b.first].text) or b.choices[1].text
+                local id_key = b.code .. "\t" .. target_text
+                local changed = false
+                if st.learned[id_key] then
+                    st.learned[id_key] = nil
+                    st.option_cache[b.code] = nil
+                    st.option_cache[b.code .. st.delim] = nil
+                    save_choices(st.id, st.learned)
+                    changed = true
+                end
+                if p[b.first] then
+                    p[b.first] = nil
+                    save_pins(ctx, p)
+                    changed = true
+                end
+                if changed then
+                    ctx:refresh_non_confirmed_composition()
+                end
+                return 1
+            end
+        end
+    end
+
+    if key:ctrl() or key:alt() then return 2 end
+    if ctx:get_option("ascii_mode") then return 2 end
 
     local k = key.keycode
     local raw = ctx.input

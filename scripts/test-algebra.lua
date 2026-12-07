@@ -84,6 +84,16 @@ assert(has_code(alts_shui, T.code["sui"], 2.5), "shui should alternate to sui")
 local units_zuang = q._tokenize("zuang", "", false, "quanpin", groups1)
 assert(#units_zuang == 1 and units_zuang[1].syl == "zhuang", "zuang should segment as zhuang")
 
+-- canonical ü->u aliases: nue -> nve (nt), lue -> lve (lt), never split into nu+e / lu+e
+local units_nue = q._tokenize("nue", "", false, "quanpin", groups0)
+assert(#units_nue == 1 and units_nue[1].raw == "nue" and units_nue[1].code == T.code["nve"] and units_nue[1].syl == "nve",
+    "nue should segment as single syllable nve")
+local units_lue = q._tokenize("lue", "", false, "quanpin", groups0)
+assert(#units_lue == 1 and units_lue[1].raw == "lue" and units_lue[1].code == T.code["lve"] and units_lue[1].syl == "lve",
+    "lue should segment as single syllable lve")
+assert(q.pinyin_to_zrm("nue dai") == T.code["nve"] .. T.code["dai"], "pinyin_to_zrm should support nue alias")
+assert(q.pinyin_to_zrm("lue guo") == T.code["lve"] .. T.code["guo"], "pinyin_to_zrm should support lue alias")
+
 -- 3. Hot-reload with updated rules.tsv and bumped nova_plugins_gen.
 write_rules("initial\tf\th\n")
 context.properties.nova_plugins_gen = "2"
@@ -94,13 +104,59 @@ assert(has_code(alts_fa, T.code["ha"], 2.5), "fa should alternate to ha after re
 local alts_ni2 = q._alternates({ raw = "ni", code = T.code["ni"], kind = "s" }, groups2)
 assert(not has_code(alts_ni2, T.code["li"]), "ni->li should be gone after reload")
 
--- 4. Disable algebra plugins.
+-- 4. Shuangpin decoupled token-level fuzzy_alts_for_tokens (without quanpin mode).
+write_rules([[
+initial	zh	z
+initial	sh	s
+final	en	eng
+]])
+context.options.quanpin = false
 context.properties.nova_plugins_gen = "3"
+context.properties.nova_algebra_dirs = tmp .. "/\n"
+local alt_sp, sig_sp = q.fuzzy_alts_for_tokens(context, { "wo", "si", "yi", "ge", "siAX", "mg" })
+assert(sig_sp:find("algebra:", 1, true), "shuangpin fuzzy signature should include algebra")
+assert(alt_sp:find("si:" .. T.code["shi"] .. ",", 1, true), "si should expand to shi (ui) in shuangpin")
+assert(alt_sp:find("mg:" .. T.code["men"] .. ",", 1, true), "mg (meng) should expand to men (mf) in shuangpin")
+assert(not alt_sp:find("siAX:", 1, true), "aux-code token siAX must NOT be fuzzy-expanded")
+
+-- 5. algebra mode: replace clears rules from earlier algebra plugins
+local tmp2 = os.tmpname()
+os.remove(tmp2)
+os.execute("mkdir -p " .. tmp2)
+local mf2 = assert(io.open(tmp2 .. "/manifest.yaml", "w"))
+mf2:write("id: alg2\ntype: algebra\nmode: replace\n")
+mf2:close()
+local rf2 = assert(io.open(tmp2 .. "/rules.tsv", "w"))
+rf2:write("initial\tf\th\n")
+rf2:close()
+context.options.quanpin = true
+context.properties.nova_plugins_gen = "4"
+context.properties.nova_algebra_dirs = tmp .. "/\n" .. tmp2 .. "/\n"
+local groups_rep = q._groups(context)
+assert(has_code(q._alternates({ raw = "fa", code = T.code["fa"], kind = "s" }, groups_rep), T.code["ha"], 2.5), "replace plugin rule f<->h active")
+assert(not has_code(q._alternates({ raw = "zhan", code = T.code["zhan"], kind = "s" }, groups_rep), T.code["zan"]), "replace mode cleared earlier zh<->z rule")
+os.execute("rm -rf " .. tmp2)
+assert((context.properties.nova_qp_raw or "") == "", "zrm/shuangpin fuzzy must NOT touch nova_qp_raw")
+
+-- 5. Disable algebra plugins.
+context.options.quanpin = true
+context.properties.nova_plugins_gen = "4"
 context.properties.nova_algebra_dirs = ""
 local groups3, sig3 = q._groups(context)
 assert(not groups3.algebra and sig3 == "", "algebra should be disabled when dirs empty")
 local alts_fa3 = q._alternates({ raw = "fa", code = T.code["fa"], kind = "s" }, groups3)
 assert(not has_code(alts_fa3, T.code["ha"]), "fa->ha should be gone when disabled")
+local alt_sp_off, sig_sp_off = q.fuzzy_alts_for_tokens(context, { "wo", "si" })
+assert(alt_sp_off == "" and sig_sp_off == "", "fuzzy_alts_for_tokens should be empty when disabled")
+
+-- 6. Quanpin alternate-split candidates (xian -> xi+an, qie -> qi+e, fangan -> fan+gan).
+local sp_xian = q.alt_splits("xian", T.code["xian"])
+assert(sp_xian and sp_xian[1] == T.code["xi"] .. T.code["an"], "xian should alt-split to xi+an")
+local sp_qie = q.alt_splits("qie", T.code["qie"])
+assert(sp_qie and sp_qie[1] == T.code["qi"] .. T.code["e"], "qie should alt-split to qi+e")
+local sp_fangan = q.alt_splits("fangan", T.code["fang"] .. T.code["an"])
+assert(sp_fangan and sp_fangan[1] == T.code["fan"] .. T.code["gan"], "fangan should alt-split to fan+gan")
+assert(q.alt_splits("xi'an", T.code["xi"] .. T.code["an"]) == nil, "explicit apostrophe should not alt-split")
 
 os.execute("rm -rf " .. tmp)
 print("PASS algebra hot-reload and fuzzy matching tests")

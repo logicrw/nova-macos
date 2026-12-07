@@ -9,29 +9,36 @@
 --   on_commit(text, ctx)          -> 上屏通知
 --   on_idle(ctx)                  -> 用户停顿打字到达 nova.request_idle(ctx, ms) 时触发，随后自动重跑过滤流水线
 --
--- Plugin API v2 暴露只读 nova 表：
+-- Plugin API v2 暴露只读 nova 表与只读 ctx 代理：
 --   nova.id, nova.dir, nova.read_file(rel)
 --   nova.settings, nova.get_setting(key, fallback)
 --   nova.storage.{ get(k), set(k, v), all() }（受配额限制的每插件键值持久化）
 --   nova.lookup(zrm_code, limit), nova.lookup_pinyin(pinyin_str, limit)（查主词典与词库插件，单次回调限 64 次）
 --   nova.layout(ctx), nova.sp_to_zrm(str, layout_id), nova.sp_initial(ch, layout_id), nova.sp_keys(layout_id)
 --   nova.commit_text(text)（在 on_key / on_idle 中直接上屏文本）
+--   nova.clear_composition(ctx)（需在 manifest.yaml 声明 capabilities: clear_composition）
 --   nova.request_idle(ctx, delay_ms), nova.is_idle(ctx)
---   nova.set_alt_gate({ auto_show = bool, idle_ms = number }), nova.alt_gate_allow(ctx)
---   nova.tree.{ blocks(ctx), add_alts(ctx, block_idx, alts, opts) }
---   nova.now_ms(), nova.random(m, n)
+--   nova.set_alt_gate({ auto_show = bool, idle_ms = number }), nova.alt_gate_allow(ctx)（多插件保守合并）
+--   nova.services.{ register(name, val), unregister(name), get(name) }（通用插件间服务注册表）
+--   nova.tree.{ blocks(ctx), add_alts(ctx, block_idx, alts, opts), clear(ctx) }
+--   nova.now_ms()（跨平台墙钟单调毫秒）, nova.random(m, n)
 --
--- 沙盒与熔断：
---   - 仅暴露安全标准库副本与只读 nova 表，禁止 os/io/package/debug/require/_G。
+-- 沙盒与红线强制：
+--   - 仅暴露安全标准库副本、只读 nova 表与受限 ctx 代理，禁止 os/io/package/debug/require/_G 及直接改写 ctx.input/set_property/clear。
+--   - on_filter 存在 nova_tree 时严禁篡改 cands[1] 首选整句；空树改写需声明 capabilities: override_empty_tree。
+--   - 按 manifest.yaml 的 priority 降序（同级保持原序）执行；检测按键/服务冲突并记录在 M._conflicts()。
 --   - 每次调用受 debug.sethook 指令数上限（50,000）与 pcall 保护；超时或报错则记日志并在本代内禁用。
 
 local M = {}
 
 local INSTRUCTION_LIMIT = 50000
+local INSTRUCTION_STEP = 1000
 local MAX_LOOKUPS_PER_CALL = 64
+local MAX_HOST_CALLS_PER_CALL = 256
 local STORAGE_MAX_KEYS = 1000
 local STORAGE_MAX_VAL_BYTES = 4096
 local STORAGE_MAX_TOTAL_BYTES = 65536
+local STRING_REP_MAX_BYTES = 65536
 local REFRESH_KEY = 0xffd1  -- F20
 
 local kRejected, kAccepted, kNoop = 0, 1, 2
@@ -43,13 +50,168 @@ if not ok_dicts then dicts = nil end
 
 local loaded_stamp = nil
 local plugins = {}
-local active_alt_gate = nil
+local alt_gates = {}
+local services = {}
+local hook_conflicts = {}
 local active_timed_out = false
+local active_paused = false
+local active_in_sandbox = false
+local active_host_calls = 0
+
+local function run_trusted(fn, ...)
+    if not active_in_sandbox then return fn(...) end
+    active_host_calls = active_host_calls + 1
+    if active_host_calls > MAX_HOST_CALLS_PER_CALL then
+        active_timed_out = true
+        error("hook host call limit exceeded (" .. MAX_HOST_CALLS_PER_CALL .. ")", 2)
+    end
+    local prev = active_paused
+    active_paused = true
+    local res = { pcall(fn, ...) }
+    active_paused = prev
+    if not res[1] then error(res[2], 0) end
+    return table.unpack(res, 2)
+end
 local active_engine = nil
 local active_ctx = nil
 local active_translator = nil
 local active_lookup_count = 0
 local rng_seeded = false
+
+local last_now_ms = 0
+
+local raw_string_rep = string.rep
+local function bounded_string_rep(s, n, sep)
+    if active_in_sandbox and not active_paused then
+        local s_str = (type(s) == "string" or type(s) == "number") and tostring(s) or nil
+        if s_str and type(n) == "number" then
+            local count = math.floor(n)
+            if count > 0 then
+                if count > STRING_REP_MAX_BYTES then
+                    error("string.rep output limit exceeded (" .. STRING_REP_MAX_BYTES .. " bytes)", 2)
+                end
+                local sep_len = 0
+                if sep ~= nil and (type(sep) == "string" or type(sep) == "number") then
+                    sep_len = #tostring(sep)
+                end
+                if #s_str * count + sep_len * (count - 1) > STRING_REP_MAX_BYTES then
+                    error("string.rep output limit exceeded (" .. STRING_REP_MAX_BYTES .. " bytes)", 2)
+                end
+            end
+        end
+    end
+    return raw_string_rep(s, n, sep)
+end
+string.rep = bounded_string_rep
+
+local proxy_to_real = setmetatable({}, { __mode = "k" })
+local cand_proxy_to_real = setmetatable({}, { __mode = "k" })
+
+local function make_cand_proxy(cand)
+    if type(cand) ~= "table" and type(cand) ~= "userdata" then return cand end
+    local fields = {
+        text = cand.text,
+        comment = cand.comment,
+        type = cand.type,
+        start = cand.start,
+        _start = cand._start,
+        _end = cand._end,
+        quality = cand.quality,
+        preedit = cand.preedit,
+    }
+    local proxy = {}
+    cand_proxy_to_real[proxy] = cand
+    return setmetatable(proxy, {
+        __index = fields,
+        __newindex = function()
+            error("candidate is read-only", 2)
+        end,
+        __metatable = false,
+    })
+end
+
+local READABLE_PROPS = {
+    nova_tree = true,
+    nova_qp_raw = true,
+    nova_layout = true,
+    nova_layout_type = true,
+    nova_cursor = true,
+    nova_idle_state = true,
+    nova_idle_ms = true,
+    nova_plugins_gen = true,
+}
+
+local function unwrap_ctx(c)
+    if c ~= nil and proxy_to_real[c] then
+        return proxy_to_real[c]
+    end
+    return active_ctx or c
+end
+
+local function make_ctx_proxy(real_ctx)
+    if not real_ctx then return nil end
+    local proxy = {}
+    proxy_to_real[proxy] = real_ctx
+    local methods = {
+        is_composing = function()
+            return real_ctx.is_composing and real_ctx:is_composing() or false
+        end,
+        get_commit_text = function()
+            return real_ctx.get_commit_text and real_ctx:get_commit_text() or ""
+        end,
+        get_property = function(_, k)
+            if type(k) == "string" and READABLE_PROPS[k] and real_ctx.get_property then
+                return real_ctx:get_property(k)
+            end
+            return nil
+        end,
+        get_option = function(_, k)
+            if type(k) == "string" and real_ctx.get_option then
+                return real_ctx:get_option(k)
+            end
+            return false
+        end,
+    }
+    return setmetatable(proxy, {
+        __index = function(_, k)
+            if k == "input" then
+                return real_ctx.input or ""
+            elseif k == "caret_pos" then
+                return real_ctx.caret_pos
+            end
+            return methods[k]
+        end,
+        __newindex = function()
+            error("ctx is read-only", 2)
+        end,
+        __metatable = false,
+    })
+end
+
+local function record_conflict(kind, key, prev_id, curr_id)
+    hook_conflicts[#hook_conflicts + 1] = {
+        kind = kind,
+        key = key,
+        prev = prev_id,
+        curr = curr_id,
+    }
+    if log and log.warning then
+        log.warning(string.format("nova_hooks: %s conflict on '%s' between '%s' and '%s'", kind, tostring(key), tostring(prev_id), tostring(curr_id)))
+    end
+end
+
+local fallback_base_sec = nil
+local function wall_now_ms()
+    if type(nova_steady_ms) == "function" then
+        return nova_steady_ms()
+    end
+    local now_sec = os.time()
+    if fallback_base_sec == nil then fallback_base_sec = now_sec end
+    local ms = (now_sec - fallback_base_sec) * 1000
+    if ms < last_now_ms then ms = last_now_ms end
+    last_now_ms = ms
+    return ms
+end
 
 local function ensure_rng_seeded()
     if not rng_seeded then
@@ -133,13 +295,34 @@ local function parse_inline_map(s)
     return out
 end
 
-local function parse_manifest_settings(dir)
+local function parse_csv_set(raw)
+    local out = {}
+    local s = trim(raw or "")
+    if s:sub(1, 1) == "[" and s:sub(-1, -1) == "]" then
+        s = trim(s:sub(2, -2))
+    end
+    if s == "" then return out end
+    for item in s:gmatch("[^,]+") do
+        local k = unquote(trim(item))
+        if k ~= "" then out[k] = true end
+    end
+    return out
+end
+
+local function parse_manifest_meta(dir)
+    local meta = {
+        specs = {},
+        defaults = {},
+        priority = 0,
+        hook_points = nil,
+        capabilities = {},
+        api_version = 2,
+    }
     local f = io.open(dir .. "manifest.yaml", "rb")
-    if not f then return {}, {} end
+    if not f then return meta end
     local text = f:read("a") or ""
     f:close()
-    local specs, defaults = {}, {}
-    local in_settings = false
+    local section = nil
     for raw in text:gsub("\r", ""):gmatch("[^\n]+") do
         local line = strip_yaml_comment(raw)
         if trim(line) ~= "" then
@@ -150,30 +333,62 @@ local function parse_manifest_settings(dir)
                 if colon then
                     local k = unquote(body:sub(1, colon - 1))
                     local v = trim(body:sub(colon + 1))
-                    in_settings = (k == "settings" and v == "")
+                    if k == "settings" and v == "" then
+                        section = "settings"
+                    elseif k == "capabilities" and v == "" then
+                        section = "capabilities"
+                    elseif k == "hook_point" and v == "" then
+                        section = "hook_point"
+                        meta.hook_points = {}
+                    else
+                        section = nil
+                        if k == "priority" then
+                            local n = tonumber(unquote(v))
+                            if n then meta.priority = math.floor(n) end
+                        elseif k == "api_version" then
+                            local n = tonumber(unquote(v))
+                            if n then meta.api_version = math.floor(n) end
+                        elseif k == "hook_point" and v ~= "" then
+                            meta.hook_points = parse_csv_set(v)
+                        elseif k == "capabilities" and v ~= "" then
+                            meta.capabilities = parse_csv_set(v)
+                        end
+                    end
                 else
-                    in_settings = false
+                    section = nil
                 end
-            elseif #lead == 2 and in_settings then
+            elseif #lead == 2 and section == "settings" then
                 local colon = body:find(":", 1, true)
                 if colon then
                     local skey = unquote(body:sub(1, colon - 1))
                     local map = parse_inline_map(body:sub(colon + 1))
                     if skey ~= "" and map and map.type then
-                        specs[skey] = map
+                        meta.specs[skey] = map
                         if map.type == "bool" then
-                            defaults[skey] = (map.default == "true")
+                            meta.defaults[skey] = (map.default == "true")
                         elseif map.type == "slider" then
-                            defaults[skey] = tonumber(map.default) or 0
+                            meta.defaults[skey] = tonumber(map.default) or 0
                         elseif map.type == "select" then
-                            defaults[skey] = map.default or ""
+                            meta.defaults[skey] = map.default or ""
                         end
                     end
+                end
+            elseif #lead >= 2 and section == "capabilities" then
+                local item = body:match("^%-%s*(.+)$")
+                if item then
+                    local cap = unquote(trim(item))
+                    if cap ~= "" then meta.capabilities[cap] = true end
+                end
+            elseif #lead >= 2 and section == "hook_point" then
+                local item = body:match("^%-%s*(.+)$")
+                if item then
+                    local pt = unquote(trim(item))
+                    if pt ~= "" then meta.hook_points[pt] = true end
                 end
             end
         end
     end
-    return specs, defaults
+    return meta
 end
 
 local function user_root_dir(ctx)
@@ -372,7 +587,7 @@ local function split_str(s, sep)
 end
 
 local function tree_blocks(ctx)
-    local c = ctx or active_ctx
+    local c = unwrap_ctx(ctx)
     if not c or not c.get_property then return {} end
     local raw = c:get_property("nova_tree") or ""
     if raw == "" or raw == "\n" then return {} end
@@ -414,7 +629,7 @@ local function tree_blocks(ctx)
 end
 
 local function tree_add_alts(ctx, block_idx, new_alts, opts)
-    local c = ctx or active_ctx
+    local c = unwrap_ctx(ctx)
     if not c or not c.get_property or type(new_alts) ~= "table" or #new_alts == 0 then
         return false
     end
@@ -587,8 +802,53 @@ local function make_nova_api(plugin)
         __index = {
             blocks = tree_blocks,
             add_alts = tree_add_alts,
+            clear = function(ctx)
+                if not (plugin.capabilities and plugin.capabilities.override_empty_tree) then
+                    error("capability 'override_empty_tree' required in manifest.yaml", 2)
+                end
+                local c = unwrap_ctx(ctx)
+                if not c or not c.set_property then return false end
+                if #tree_blocks(c) > 0 then return false end
+                c:set_property("nova_tree", "")
+                return true
+            end,
         },
         __newindex = function() error("nova.tree is read-only", 2) end,
+        __metatable = false,
+    })
+
+    local services_proxy = setmetatable({}, {
+        __index = {
+            register = function(name, val)
+                if type(name) ~= "string" or name == "" then return false end
+                if not services[name] then services[name] = {} end
+                for other_id, entry in pairs(services[name]) do
+                    if other_id ~= id and entry.plugin and not entry.plugin.disabled then
+                        record_conflict("service", name, other_id, id)
+                    end
+                end
+                services[name][id] = { plugin = plugin, value = val }
+                return true
+            end,
+            unregister = function(name)
+                if type(name) ~= "string" or not services[name] then return false end
+                services[name][id] = nil
+                return true
+            end,
+            get = function(name)
+                local out = {}
+                local bucket = type(name) == "string" and services[name] or nil
+                if not bucket then return out end
+                for _, p in ipairs(plugins) do
+                    local entry = bucket[p.id]
+                    if entry and not p.disabled then
+                        out[#out + 1] = { plugin_id = p.id, value = entry.value }
+                    end
+                end
+                return out
+            end,
+        },
+        __newindex = function() error("nova.services is read-only", 2) end,
         __metatable = false,
     })
 
@@ -603,48 +863,60 @@ local function make_nova_api(plugin)
             return v
         end,
         storage = storage_proxy,
-        lookup = do_lookup,
+        lookup = function(code, limit)
+            return run_trusted(do_lookup, code, limit)
+        end,
         lookup_pinyin = function(py, limit)
-            if not quanpin or not quanpin.pinyin_to_zrm then return {} end
-            local zrm = quanpin.pinyin_to_zrm(py)
-            if not zrm then return {} end
-            return do_lookup(zrm, limit)
+            return run_trusted(function()
+                if not quanpin or not quanpin.pinyin_to_zrm then return {} end
+                local zrm = quanpin.pinyin_to_zrm(py)
+                if not zrm then return {} end
+                return do_lookup(zrm, limit)
+            end)
         end,
         layout = function(ctx)
-            local c = ctx or active_ctx
-            local lid = (quanpin and quanpin.active_layout and c) and quanpin.active_layout(c) or "zrm"
-            local inp = (c and c.input) or ""
-            local raw = (c and c.get_property and (c:get_property("nova_qp_raw") or "")) or ""
-            if raw == "" then raw = inp end
-            local cur_str = (c and c.get_property and (c:get_property("nova_cursor") or "")) or ""
-            return {
-                id = lid,
-                is_quanpin = lid == "quanpin",
-                is_table = lid == "table",
-                is_shuangpin = lid ~= "quanpin" and lid ~= "table",
-                raw = raw,
-                input = inp,
-                focused = cur_str ~= "",
-                cursor = tonumber(cur_str) or #inp,
-            }
+            return run_trusted(function()
+                local c = unwrap_ctx(ctx)
+                local lid = (quanpin and quanpin.active_layout and c) and quanpin.active_layout(c) or "zrm"
+                local inp = (c and c.input) or ""
+                local raw = (c and c.get_property and (c:get_property("nova_qp_raw") or "")) or ""
+                if raw == "" then raw = inp end
+                local cur_str = (c and c.get_property and (c:get_property("nova_cursor") or "")) or ""
+                return {
+                    id = lid,
+                    is_quanpin = lid == "quanpin",
+                    is_table = lid == "table",
+                    is_shuangpin = lid ~= "quanpin" and lid ~= "table",
+                    raw = raw,
+                    input = inp,
+                    focused = cur_str ~= "",
+                    cursor = tonumber(cur_str) or #inp,
+                }
+            end)
         end,
         sp_to_zrm = function(pair_or_str, layout_id)
-            if not quanpin or not quanpin.sp_pair_to_zrm then return nil end
-            local lid = layout_id
-            if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
-            return quanpin.sp_pair_to_zrm(pair_or_str, lid)
+            return run_trusted(function()
+                if not quanpin or not quanpin.sp_pair_to_zrm then return nil end
+                local lid = layout_id
+                if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
+                return quanpin.sp_pair_to_zrm(pair_or_str, lid)
+            end)
         end,
         sp_initial = function(ch, layout_id)
-            if not quanpin or not quanpin.sp_initial_to_zrm then return nil end
-            local lid = layout_id
-            if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
-            return quanpin.sp_initial_to_zrm(ch, lid)
+            return run_trusted(function()
+                if not quanpin or not quanpin.sp_initial_to_zrm then return nil end
+                local lid = layout_id
+                if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
+                return quanpin.sp_initial_to_zrm(ch, lid)
+            end)
         end,
         sp_keys = function(layout_id)
-            if not quanpin or not quanpin.sp_keys_copy then return {} end
-            local lid = layout_id
-            if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
-            return quanpin.sp_keys_copy(lid)
+            return run_trusted(function()
+                if not quanpin or not quanpin.sp_keys_copy then return {} end
+                local lid = layout_id
+                if not lid and quanpin.active_layout then lid = quanpin.active_layout(active_ctx) end
+                return quanpin.sp_keys_copy(lid)
+            end)
         end,
         commit_text = function(text)
             if type(text) ~= "string" or text == "" or not active_engine or not active_engine.commit_text then
@@ -653,8 +925,20 @@ local function make_nova_api(plugin)
             active_engine:commit_text(text)
             return true
         end,
+        clear_composition = function(ctx)
+            if not (plugin.capabilities and plugin.capabilities.clear_composition) then
+                error("capability 'clear_composition' required in manifest.yaml", 2)
+            end
+            local c = unwrap_ctx(ctx)
+            if not c or not c.clear then return false end
+            if c.input and c.input ~= "" then
+                c:clear()
+                return true
+            end
+            return false
+        end,
         request_idle = function(ctx, delay_ms)
-            local c = ctx or active_ctx
+            local c = unwrap_ctx(ctx)
             if not c or not c.set_property or not c.input or c.input == "" then return false end
             if (c:get_property("nova_idle_state") or "") == c.input then return false end
             local ms = math.floor(tonumber(delay_ms) or 0)
@@ -668,15 +952,13 @@ local function make_nova_api(plugin)
             return true
         end,
         is_idle = function(ctx)
-            local c = ctx or active_ctx
+            local c = unwrap_ctx(ctx)
             if not c or not c.get_property or not c.input or c.input == "" then return false end
             return (c:get_property("nova_idle_state") or "") == c.input
         end,
         set_alt_gate = function(opts)
             if opts == nil then
-                if active_alt_gate and active_alt_gate.plugin == plugin then
-                    active_alt_gate = nil
-                end
+                alt_gates[id] = nil
                 return true
             end
             if type(opts) ~= "table" then return false end
@@ -684,7 +966,12 @@ local function make_nova_api(plugin)
             local idle_ms = math.floor(tonumber(opts.idle_ms) or 0)
             if idle_ms < 0 then idle_ms = 0 end
             if idle_ms > 10000 then idle_ms = 10000 end
-            active_alt_gate = {
+            for other_id, entry in pairs(alt_gates) do
+                if other_id ~= id and entry.plugin and not entry.plugin.disabled then
+                    record_conflict("alt_gate", "alt_gate", other_id, id)
+                end
+            end
+            alt_gates[id] = {
                 plugin = plugin,
                 auto_show = auto_show,
                 idle_ms = idle_ms,
@@ -692,26 +979,32 @@ local function make_nova_api(plugin)
             return true
         end,
         alt_gate_allow = function(ctx)
-            local c = ctx or active_ctx
+            local c = unwrap_ctx(ctx)
             if not c or not c.input or c.input == "" then return false end
             if c.get_property and (c:get_property("nova_cursor") or "") ~= "" then
                 return true
             end
-            local gate = active_alt_gate
-            if not gate or (gate.plugin and gate.plugin.disabled) then
-                return true
+            local any_gate = false
+            local max_idle_ms = 0
+            for _, gate in pairs(alt_gates) do
+                if gate and (not gate.plugin or not gate.plugin.disabled) then
+                    any_gate = true
+                    if not gate.auto_show then
+                        return false
+                    end
+                    if gate.idle_ms > max_idle_ms then
+                        max_idle_ms = gate.idle_ms
+                    end
+                end
             end
-            if not gate.auto_show then
-                return false
-            end
-            if gate.idle_ms <= 0 then
+            if not any_gate or max_idle_ms <= 0 then
                 return true
             end
             if c.get_property and (c:get_property("nova_idle_state") or "") == c.input then
                 return true
             end
             if c.set_property then
-                local ms = gate.idle_ms < 50 and 50 or gate.idle_ms
+                local ms = max_idle_ms < 50 and 50 or max_idle_ms
                 local cur = tonumber(c:get_property("nova_idle_ms") or "")
                 if not cur or ms < cur then
                     c:set_property("nova_idle_ms", tostring(ms))
@@ -719,10 +1012,9 @@ local function make_nova_api(plugin)
             end
             return false
         end,
+        services = services_proxy,
         tree = tree_proxy,
-        now_ms = function()
-            return math.floor(os.clock() * 1000)
-        end,
+        now_ms = wall_now_ms,
         random = function(m, n)
             ensure_rng_seeded()
             if m ~= nil and n ~= nil then return math.random(m, n) end
@@ -761,9 +1053,14 @@ local function make_sandbox_env(plugin)
         safe_math.randomseed = nil
     end
 
+    local safe_string = copy_table(string)
+    if safe_string then
+        safe_string.rep = string.rep
+    end
+
     return {
         math = safe_math,
-        string = copy_table(string),
+        string = safe_string,
         table = copy_table(table),
         utf8 = copy_table(utf8),
         ipairs = ipairs,
@@ -783,14 +1080,24 @@ end
 
 local function call_sandboxed(plugin, hook_name, fn, ...)
     active_timed_out = false
+    active_paused = false
+    active_in_sandbox = true
     active_lookup_count = 0
+    active_host_calls = 0
+    local used_instructions = 0
     local prev_hook, prev_mask, prev_count = debug.gethook()
     local function timeout_hook()
-        active_timed_out = true
-        error("hook instruction limit exceeded (" .. INSTRUCTION_LIMIT .. ")", 2)
+        if active_paused then return end
+        used_instructions = used_instructions + INSTRUCTION_STEP
+        if used_instructions >= INSTRUCTION_LIMIT then
+            active_timed_out = true
+            error("hook instruction limit exceeded (" .. INSTRUCTION_LIMIT .. ")", 2)
+        end
     end
-    debug.sethook(timeout_hook, "", INSTRUCTION_LIMIT)
+    debug.sethook(timeout_hook, "", INSTRUCTION_STEP)
     local ok, r1, r2 = pcall(fn, ...)
+    active_in_sandbox = false
+    active_paused = false
     if prev_hook then
         debug.sethook(prev_hook, prev_mask, prev_count)
     else
@@ -800,7 +1107,9 @@ local function call_sandboxed(plugin, hook_name, fn, ...)
     active_timed_out = false
     if timed_out then
         ok = false
-        r1 = "hook instruction limit exceeded (" .. INSTRUCTION_LIMIT .. ")"
+        if type(r1) ~= "string" or (not r1:find("instruction limit", 1, true) and not r1:find("host call limit", 1, true)) then
+            r1 = "hook instruction limit exceeded (" .. INSTRUCTION_LIMIT .. ")"
+        end
     end
     if not ok then
         plugin.disabled = true
@@ -817,7 +1126,7 @@ local function plugin_id_from_dir(dir)
     return trimmed:match("([^/\\]+)$") or trimmed
 end
 
-local function load_plugin(raw_dir, ctx)
+local function load_plugin(raw_dir, ctx, load_order)
     local dir = raw_dir:match("[/\\]$") and raw_dir or (raw_dir .. "/")
     local path = dir .. "hook.lua"
     local f = io.open(path, "rb")
@@ -826,9 +1135,26 @@ local function load_plugin(raw_dir, ctx)
     f:close()
 
     local id = plugin_id_from_dir(dir)
-    local specs, defaults = parse_manifest_settings(dir)
-    local settings = load_PluginSettings(id, specs, defaults, user_root_dir(ctx))
-    local plugin = { id = id, dir = dir, hooks = nil, disabled = false, settings = settings }
+    local meta = parse_manifest_meta(dir)
+    if meta.api_version and meta.api_version > 2 then
+        if log and log.error then
+            log.error(string.format("nova_hooks: skipped '%s': unsupported api_version %s (max 2)", id, tostring(meta.api_version)))
+        end
+        return nil
+    end
+    local settings = load_PluginSettings(id, meta.specs, meta.defaults, user_root_dir(ctx))
+    local plugin = {
+        id = id,
+        dir = dir,
+        hooks = nil,
+        disabled = false,
+        settings = settings,
+        priority = meta.priority or 0,
+        hook_points = meta.hook_points,
+        capabilities = meta.capabilities or {},
+        api_version = meta.api_version or 2,
+        load_order = load_order or 0,
+    }
 
     active_ctx = ctx
     local env = make_sandbox_env(plugin)
@@ -852,6 +1178,11 @@ local function load_plugin(raw_dir, ctx)
     return plugin
 end
 
+local function plugin_allows_point(plugin, point_name)
+    if not plugin.hook_points then return true end
+    return plugin.hook_points[point_name] == true or plugin.hook_points["on_" .. point_name] == true
+end
+
 function M.sync(ctx)
     local dirs = ctx:get_property("nova_hooks") or ""
     local gen = ctx:get_property("nova_plugins_gen") or ""
@@ -864,16 +1195,41 @@ function M.sync(ctx)
     end
     loaded_stamp = stamp
     plugins = {}
-    active_alt_gate = nil
+    alt_gates = {}
+    services = {}
+    hook_conflicts = {}
     if dirs == "" then return true end
     if quanpin and quanpin.active_layout then
-        pcall(quanpin.active_layout, ctx)
+        local ok_l, lid = pcall(quanpin.active_layout, ctx)
+        if ok_l and lid and lid ~= "quanpin" and lid ~= "table" and quanpin.sp_initial_to_zrm then
+            pcall(quanpin.sp_initial_to_zrm, "l", lid)
+        end
     end
+    local idx = 0
     for dir in dirs:gmatch("[^\r\n]+") do
         if dir ~= "" then
-            local p = load_plugin(dir, ctx)
+            idx = idx + 1
+            local p = load_plugin(dir, ctx, idx)
             if p then
                 plugins[#plugins + 1] = p
+            end
+        end
+    end
+    table.sort(plugins, function(a, b)
+        if a.priority ~= b.priority then return a.priority > b.priority end
+        return a.load_order < b.load_order
+    end)
+    -- 检测同热键声明冲突（例如多个 on_key 插件抢同一个 hotkey 设置值）
+    local hotkey_owners = {}
+    for _, p in ipairs(plugins) do
+        if not p.disabled and type(p.hooks.on_key) == "function" then
+            local hk = p.settings and p.settings.hotkey
+            if type(hk) == "string" and hk ~= "" and hk ~= "none" then
+                if hotkey_owners[hk] then
+                    record_conflict("hotkey", hk, hotkey_owners[hk], p.id)
+                else
+                    hotkey_owners[hk] = p.id
+                end
             end
         end
     end
@@ -882,6 +1238,10 @@ end
 
 function M._plugins()
     return plugins
+end
+
+function M._conflicts()
+    return hook_conflicts
 end
 
 local function emit_candidate(item, default_start, default_end)
@@ -920,9 +1280,10 @@ function processor.init(env)
             end
             if #plugins == 0 then return end
             local text = c:get_commit_text()
+            local c_proxy = make_ctx_proxy(c)
             for _, p in ipairs(plugins) do
-                if not p.disabled and type(p.hooks.on_commit) == "function" then
-                    call_sandboxed(p, "on_commit", p.hooks.on_commit, text, c)
+                if not p.disabled and plugin_allows_point(p, "commit") and type(p.hooks.on_commit) == "function" then
+                    call_sandboxed(p, "on_commit", p.hooks.on_commit, text, c_proxy)
                 end
             end
         end)
@@ -950,9 +1311,10 @@ function processor.func(key, env)
         local inp = ctx.input or ""
         if inp == "" then return kAccepted end
         ctx:set_property("nova_idle_state", inp)
+        local c_proxy = make_ctx_proxy(ctx)
         for _, p in ipairs(plugins) do
-            if not p.disabled and type(p.hooks.on_idle) == "function" then
-                call_sandboxed(p, "on_idle", p.hooks.on_idle, ctx)
+            if not p.disabled and plugin_allows_point(p, "idle") and type(p.hooks.on_idle) == "function" then
+                call_sandboxed(p, "on_idle", p.hooks.on_idle, c_proxy)
             end
         end
         if ctx.refresh_non_confirmed_composition then
@@ -961,17 +1323,18 @@ function processor.func(key, env)
         return kAccepted
     end
 
-    if #plugins == 0 then return kNoop end
-
     local is_release = key.release and key:release() or false
     if not is_release and key.keycode ~= REFRESH_KEY and ctx.set_property then
         ctx:set_property("nova_idle_ms", "")
         ctx:set_property("nova_idle_state", "")
     end
 
+    if #plugins == 0 then return kNoop end
+
+    local c_proxy = make_ctx_proxy(ctx)
     for _, p in ipairs(plugins) do
-        if not p.disabled and type(p.hooks.on_key) == "function" then
-            local ok, res = call_sandboxed(p, "on_key", p.hooks.on_key, key, ctx)
+        if not p.disabled and plugin_allows_point(p, "key") and type(p.hooks.on_key) == "function" then
+            local ok, res = call_sandboxed(p, "on_key", p.hooks.on_key, key, c_proxy)
             if ok then
                 if res == true or res == kAccepted then
                     return kAccepted
@@ -998,9 +1361,10 @@ function translator.func(input, seg, env)
     ensure_translator(env)
     M.sync(ctx)
     if #plugins == 0 then return end
+    local c_proxy = make_ctx_proxy(ctx)
     for _, p in ipairs(plugins) do
-        if not p.disabled and type(p.hooks.on_translate) == "function" then
-            local ok, res = call_sandboxed(p, "on_translate", p.hooks.on_translate, input, seg, ctx)
+        if not p.disabled and plugin_allows_point(p, "translate") and type(p.hooks.on_translate) == "function" then
+            local ok, res = call_sandboxed(p, "on_translate", p.hooks.on_translate, input, seg, c_proxy)
             if ok and type(res) == "table" then
                 for _, item in ipairs(res) do
                     emit_candidate(item, seg._start, seg._end)
@@ -1046,11 +1410,49 @@ function filter.func(translation, env)
         cands[#cands + 1] = cand
     end
 
+    local raw_tree = ctx.get_property and (ctx:get_property("nova_tree") or "") or ""
+    local has_tree = raw_tree ~= "" and raw_tree ~= "\n"
+    local orig_top = cands[1]
+    local c_proxy = make_ctx_proxy(ctx)
+
+    local function unwrap_cands(list)
+        local out = {}
+        for i = 1, #list do
+            local item = list[i]
+            out[i] = (item ~= nil and cand_proxy_to_real[item]) or item
+        end
+        return out
+    end
+
     for _, p in ipairs(plugins) do
-        if not p.disabled and type(p.hooks.on_filter) == "function" then
-            local ok, res = call_sandboxed(p, "on_filter", p.hooks.on_filter, cands, ctx)
+        if not p.disabled and plugin_allows_point(p, "filter") and type(p.hooks.on_filter) == "function" then
+            local view = {}
+            for i = 1, #cands do view[i] = make_cand_proxy(cands[i]) end
+            local ok, res = call_sandboxed(p, "on_filter", p.hooks.on_filter, view, c_proxy)
             if ok and type(res) == "table" then
-                cands = res
+                local unwrapped = unwrap_cands(res)
+                if has_tree then
+                    -- 红线强制：存在词块树时严禁替换或重排 cands[1] 首选对象（含同文本伪造对象）。
+                    if orig_top ~= nil and not rawequal(unwrapped[1], orig_top) then
+                        if log and log.warning then
+                            log.warning(string.format("nova_hooks: blocked '%s' from replacing cands[1] while nova_tree is active", p.id))
+                        end
+                    else
+                        cands = unwrapped
+                    end
+                elseif p.capabilities and p.capabilities.override_empty_tree then
+                    cands = unwrapped
+                    orig_top = cands[1]
+                else
+                    -- 未声明 override_empty_tree 能力时，仅允许保留原首选对象（rawequal）。
+                    if orig_top ~= nil and not rawequal(unwrapped[1], orig_top) then
+                        if log and log.warning then
+                            log.warning(string.format("nova_hooks: blocked '%s' from replacing cands[1] without capability 'override_empty_tree'", p.id))
+                        end
+                    else
+                        cands = unwrapped
+                    end
+                end
             end
         end
     end

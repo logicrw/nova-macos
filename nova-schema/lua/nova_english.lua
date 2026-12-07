@@ -34,9 +34,65 @@ local SHORT = {
     ml = true, dl = true, cv = true, qa = true, vs = true, ws = true, uv = true, tv = true, pc = true,
 }
 
+local base_words, base_prefixes
 local words     -- 小写词 -> true；一个词库都读不到时是 false
 local prefixes  -- 三个字母以上的词的前缀（两个字母起）
 local max_len = 0
+local en_plugin_stamp = nil
+
+local function add_word(w, dst_words, dst_prefixes)
+    if #w >= 3 or SHORT[w] then
+        dst_words[w] = true
+        if #w > max_len then max_len = #w end
+        if #w >= 3 then
+            for i = 2, #w - 1 do dst_prefixes[w:sub(1, i)] = true end
+        end
+    end
+end
+
+local function is_en_dict_plugin(dir)
+    local f = io.open(dir .. "manifest.yaml", "rb")
+    if not f then return false end
+    local text = f:read("a") or ""
+    f:close()
+    for line in text:gsub("\r", ""):gmatch("[^\n]+") do
+        local v = line:match("^lang:%s*['\"]?([%w_-]+)['\"]?")
+        if v then return v == "en" end
+    end
+    return false
+end
+
+local function sync_plugin_en_dicts(ctx)
+    if not words or not base_words then return end
+    local dirs = ctx and ctx.get_property and (ctx:get_property("nova_dicts") or "") or ""
+    local gen = ctx and ctx.get_property and (ctx:get_property("nova_plugins_gen") or "") or ""
+    local stamp = gen .. "\n" .. dirs
+    if stamp == en_plugin_stamp then return end
+    en_plugin_stamp = stamp
+    words, prefixes = {}, {}
+    for k, v in pairs(base_words) do words[k] = v end
+    for k, v in pairs(base_prefixes) do prefixes[k] = v end
+    if dirs == "" then return end
+    for dir in dirs:gmatch("[^\r\n]+") do
+        if dir ~= "" then
+            local path = dir:match("[/\\]$") and dir or (dir .. "/")
+            if is_en_dict_plugin(path) then
+                local f = io.open(path .. "words.tsv", "rb")
+                if f then
+                    for raw in (f:read("a") or ""):gsub("\r", ""):gmatch("[^\n]+") do
+                        if raw ~= "" and raw:sub(1, 1) ~= "#" then
+                            local w = raw:match("^([^\t]+)")
+                            if w and w:match("^[A-Za-z][A-Za-z0-9'.-]*$") then
+                                add_word(w:lower(), words, prefixes)
+                            end
+                        end
+                    end
+                    f:close()
+                end
+            end
+        end
+    end
+end
 
 local function find_file(name)
     for _, dir in ipairs({ rime_api.get_user_data_dir(), rime_api.get_shared_data_dir() }) do
@@ -83,6 +139,10 @@ local function load_words()
     if not loaded then
         log.error("nova_english: en_dicts/*.dict.yaml not found")
         words = false
+    else
+        base_words, base_prefixes = {}, {}
+        for k, v in pairs(words) do base_words[k] = v end
+        for k, v in pairs(prefixes) do base_prefixes[k] = v end
     end
 end
 
@@ -141,14 +201,107 @@ local function translate(env, code)
     return nil
 end
 
+-- 查询一段自然码的所有候选（用于焦点块展开备选，最多 limit 条）。
+local function query_alts(env, code, skip_text, limit)
+    local alts, seen = {}, {}
+    if skip_text and skip_text ~= "" then seen[skip_text] = true end
+    local seg = Segment(0, #code)
+    seg.tags = Set { "abc" }
+    local tr = env.translator:query(code, seg)
+    if not tr then return alts end
+    for cand in tr:iter() do
+        if cand._end == #code and cand.text ~= "" and not seen[cand.text] then
+            seen[cand.text] = true
+            alts[#alts + 1] = cand.text
+            if #alts >= limit then break end
+        end
+    end
+    return alts
+end
+
+-- 解析上游 nova_tree 的词块，供中英混输复用中文段已分好的词块与备选。
+local function parse_upstream_tree(tree)
+    local blocks = {}
+    for line in (tree or ""):gmatch("[^\n]+") do
+        local fields = {}
+        for value in line:gmatch("[^\t]+") do fields[#fields + 1] = value end
+        local from, to = tonumber(fields[2]), tonumber(fields[3])
+        if from and to and fields[5] then
+            local text = fields[5]:match("^([^\31]*)") or ""
+            blocks[#blocks + 1] = { from = from, to = to, text = text, line = line }
+        end
+    end
+    return blocks
+end
+
+-- 上游词块恰好完整覆盖 [c0, c1] 时直接复用（保留 GPT-2 选词、概览/焦点备选与词块边界）。
+local function upstream_slice(upstream, c0, c1)
+    local slice, cur = {}, c0
+    for _, b in ipairs(upstream) do
+        if b.from >= c0 and b.to <= c1 then
+            if b.from ~= cur then return nil end
+            slice[#slice + 1] = b
+            cur = b.to
+        end
+    end
+    if cur == c1 and #slice > 0 then return slice end
+    return nil
+end
+
+-- 上游词块跨界无法直接复用时，按词库贪心把中文段切成词块（每块保留准确自然码范围，
+-- 支持 Tab 聚焦、数字改字与 [ / ] 伸缩分词）。
+local function segment_chinese(env, cn_units)
+    local blocks, i, n = {}, 1, #cn_units
+    while i <= n do
+        local best_j, best_text
+        -- 优先找最长非 sentence 词条（词库整词，最多 4 个音节）。
+        for j = math.min(n, i + 3), i, -1 do
+            local sub = {}
+            for k = i, j do sub[#sub + 1] = cn_units[k].code end
+            local sub_code = table.concat(sub)
+            local seg = Segment(0, #sub_code)
+            seg.tags = Set { "abc" }
+            local tr = env.translator:query(sub_code, seg)
+            if tr then
+                for cand in tr:iter() do
+                    if cand._end == #sub_code and cand.text ~= "" then
+                        if j == i or cand.type ~= "sentence" then
+                            best_j, best_text = j, cand.text
+                        end
+                    end
+                    break
+                end
+            end
+            if best_j then break end
+        end
+        if not best_j then
+            -- 兜底：整段剩余一次翻译成一个块
+            local sub = {}
+            for k = i, n do sub[#sub + 1] = cn_units[k].code end
+            local sub_code = table.concat(sub)
+            local text = translate(env, sub_code)
+            if not text then return nil end
+            blocks[#blocks + 1] = { c0 = cn_units[i].c0, c1 = cn_units[n].c1, code = sub_code, text = text }
+            break
+        end
+        local sub = {}
+        for k = i, best_j do sub[#sub + 1] = cn_units[k].code end
+        blocks[#blocks + 1] = { c0 = cn_units[i].c0, c1 = cn_units[best_j].c1,
+                                code = table.concat(sub), text = best_text }
+        i = best_j + 1
+    end
+    return blocks
+end
+
 -- 中文夹英文：从左到右，每个位置找最长的、切不成音节的英文词（最后一段可以是英文词的前缀），
--- 找不到就把这个单元算作中文。中文和英文都有时返回拼好的文字，否则返回 nil。
+-- 找不到就把这个单元算作中文。中文和英文都有时返回分段列表，否则返回 nil。
 local function build_mixed(env, raw, units)
     if #units < 2 then return nil end
-    local spans, r = {}, 0
+    local spans, r, c = {}, 0, 0
     for i, u in ipairs(units) do
-        spans[i] = { r0 = r, r1 = r + #u.raw, code = u.code }
+        spans[i] = { r0 = r, r1 = r + #u.raw, c0 = c, c1 = c + #u.code, code = u.code }
         r = r + #u.raw
+        c = c + #u.code
     end
 
     local function dict_match(from)
@@ -188,9 +341,22 @@ local function build_mixed(env, raw, units)
         return best
     end
 
+    local function append_cn(parts, sp, override_code)
+        local last = parts[#parts]
+        local cn_unit = { c0 = sp.c0, c1 = sp.c1, code = override_code or sp.code }
+        if last and last.cn_units then
+            last.cn_units[#last.cn_units + 1] = cn_unit
+            last.c1 = sp.c1
+            last.code = last.code .. cn_unit.code
+        else
+            parts[#parts + 1] = { c0 = sp.c0, c1 = sp.c1, code = cn_unit.code, cn_units = { cn_unit } }
+        end
+    end
+
     local parts, has_en, has_cn, i = {}, false, false, 1
     while i <= #units do
         local to, word = dict_match(i)
+        local en_from = i
         -- le 和后面的 t 碰巧拼成 let（laidaoletokyo）：下一个单元起有更长的英文词时，这个单元留给中文。
         if to and is_clean(units[i]) and i < #units then
             local _, next_word = dict_match(i + 1)
@@ -202,10 +368,8 @@ local function build_mixed(env, raw, units)
             local s = split_match(i)
             local _, next_word = dict_match(i + 1)
             if s and (not next_word or #s.word > #next_word) and (not to or #s.word > #word) then
-                local last = parts[#parts]
-                if last and last.code then last.code = last.code .. s.code
-                else parts[#parts + 1] = { code = s.code } end
-                has_cn, to, word = true, s.to, s.word
+                append_cn(parts, spans[i], s.code)
+                has_cn, to, word, en_from = true, s.to, s.word, i + 1
             end
         end
         -- 词库里没有的英文（变量名、生词）：从切不成音节的单元起，连着的切不成音节的单元算一个英文词，
@@ -241,24 +405,23 @@ local function build_mixed(env, raw, units)
             to, word = #units, word .. units[#units].raw
         end
         if to then
-            parts[#parts + 1] = { en = word }
+            parts[#parts + 1] = { en = word, c0 = spans[en_from].c0, c1 = spans[to].c1 }
             has_en, i = true, to + 1
         else
-            local last = parts[#parts]
-            if last and last.code then last.code = last.code .. spans[i].code
-            else parts[#parts + 1] = { code = spans[i].code } end
+            append_cn(parts, spans[i])
             has_cn, i = true, i + 1
         end
     end
     if not has_en or not has_cn then return nil end
 
-    local out = {}
     for _, p in ipairs(parts) do
-        local text = p.en or translate(env, p.code)
-        if not text then return nil end
-        out[#out + 1] = text
+        if not p.en then
+            local text = translate(env, p.code)
+            if not text then return nil end
+            p.text = text
+        end
     end
-    return table.concat(out)
+    return parts
 end
 
 -- 这段自然码在词库里有没有一个整词（马克、我们）：script_translator 覆盖整段的第一条候选
@@ -315,39 +478,55 @@ local function lexicon_run(env, units)
         end
     end
     if not best then return nil end
-    local before, after = "", ""
-    for i = 1, best.a - 1 do before = before .. units[i].code end
-    for i = best.b + 1, #units do after = after .. units[i].code end
-    local out = {}
-    if before ~= "" then
-        local t = translate(env, before)
-        if not t then return nil end
-        out[#out + 1] = t
+    local offsets, c = {}, 0
+    for i, u in ipairs(units) do
+        offsets[i] = c
+        c = c + #u.code
     end
-    out[#out + 1] = best.raw
-    if after ~= "" then
-        local t = translate(env, after)
+    offsets[#units + 1] = c
+
+    local parts = {}
+    if best.a > 1 then
+        local cn_units, sub = {}, {}
+        for i = 1, best.a - 1 do
+            cn_units[#cn_units + 1] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code }
+            sub[#sub + 1] = units[i].code
+        end
+        local sub_code = table.concat(sub)
+        local t = translate(env, sub_code)
         if not t then return nil end
-        out[#out + 1] = t
+        parts[#parts + 1] = { c0 = offsets[1], c1 = offsets[best.a], code = sub_code, cn_units = cn_units, text = t }
     end
-    return table.concat(out)
+    parts[#parts + 1] = { en = best.raw, c0 = offsets[best.a], c1 = offsets[best.b + 1] }
+    if best.b < #units then
+        local cn_units, sub = {}, {}
+        for i = best.b + 1, #units do
+            cn_units[#cn_units + 1] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code }
+            sub[#sub + 1] = units[i].code
+        end
+        local sub_code = table.concat(sub)
+        local t = translate(env, sub_code)
+        if not t then return nil end
+        parts[#parts + 1] = { c0 = offsets[best.b + 1], c1 = offsets[#units + 1], code = sub_code, cn_units = cn_units, text = t }
+    end
+    return parts
 end
 
--- 全拼的首选该不该换成英文：返回换成的文字，不换返回 nil。
+-- 全拼的首选该不该换成英文：返回 (纯英文字符串, nil) 或 (nil, 中英混输分段列表)。
 local function quanpin_pick(env, word, tree)
     local groups = quanpin._groups(env.engine.context)
     local ok, units = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
-    if not ok or not units or #units == 0 then return nil end
+    if not ok or not units or #units == 0 then return nil, nil end
     if all_clean(units, 1, #units) then
         -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的：树里每块是一个词，
         -- 块数等于音节数就是没有一个多字词（meeting 是「么 额 挺」、time 是「提 么」）。
         -- 马克、那么、我们是一块，照旧中文。
-        if words[word] and #units >= 2 and line_count(tree) == #units then return word end
-        local okr, mixed = pcall(lexicon_run, env, units)
-        return okr and mixed or nil
+        if words[word] and #units >= 2 and line_count(tree) == #units then return word, nil end
+        local okr, parts = pcall(lexicon_run, env, units)
+        return nil, (okr and parts or nil)
     end
-    if words[word] then return word end
-    if #word < 3 then return nil end
+    if words[word] then return word, nil end
+    if #word < 3 then return nil, nil end
     local jian, odd = 0, 0
     for _, u in ipairs(units) do
         if u.kind == "j" then jian = jian + 1
@@ -358,23 +537,88 @@ local function quanpin_pick(env, word, tree)
     local foreign = odd >= 2 or (jian + odd >= 4 and (jian + odd) * 2 >= #word)
     if (prefix or foreign) and ((#word >= 4 and prefix) or line_count(tree) ~= 1)
         and not is_clean(units[1]) and not typing_chinese(units, 1, #units) then
-        return word
+        return word, nil
     end
     if #word >= 4 then
-        local ok2, mixed = pcall(build_mixed, env, word, units)
-        if ok2 and mixed then return mixed end
+        local ok2, parts = pcall(build_mixed, env, word, units)
+        if ok2 and parts then return nil, parts end
     end
-    return nil
+    return nil, nil
 end
 
 -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
 -- 备选覆盖整串（起点 0、止在末尾），选它时 nova_tree_keys 直接在菜单里找这条候选上屏。
 local function english_tree(code, text, alts)
-    local fields = { "0a0", "0", tostring(#code), code, text .. "\31" }
+    local fields = { "0ea0", "0", tostring(#code), code, text .. "\31" }
     for _, alt in ipairs(alts) do
         fields[#fields + 1] = alt .. "\31\31" .. #code
     end
     return table.concat(fields, "\t")
+end
+
+-- 中英混输多块树：英文段独立成块（带 e 标记），中文段优先复用上游 nova_sentences/GPT-2 的词块与备选，
+-- 上游跨界时再按词库切块；确保 Tab / ←→ / [ / ] / 数字改字都能对中文段单独切分修改（nova-windows#27）。
+local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+    local upstream = parse_upstream_tree(upstream_tree)
+    local cursor = tonumber(ctx:get_property("nova_cursor") or "")
+    local lines, texts = {}, {}
+
+    local function emit_block(c0, c1, key, text, is_en, alts)
+        local focused = cursor ~= nil and cursor > c0 and cursor <= c1
+        local flags = is_en and "0e" or "0"
+        if focused then flags = flags .. "f" end
+        flags = flags .. "a0"
+        local fields = { flags, tostring(c0), tostring(c1), key, text .. "\31" }
+        if focused then
+            local saved = {}
+            for _, alt in ipairs(alts or {}) do
+                fields[#fields + 1] = string.format("%s\31\31%d\31%d", alt, c1, c0)
+                saved[#saved + 1] = string.format("%d:%d:%s\n", c0, c1, alt)
+            end
+            ctx:set_property("nova_focus_alts", table.concat(saved))
+        end
+        lines[#lines + 1] = table.concat(fields, "\t")
+        texts[#texts + 1] = text
+    end
+
+    for _, p in ipairs(parts) do
+        if p.en then
+            local seg_code = code:sub(p.c0 + 1, p.c1)
+            local alts = {}
+            if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
+                local cn_fb = translate(env, seg_code)
+                if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
+            end
+            emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
+        else
+            local slice = upstream_slice(upstream, p.c0, p.c1)
+            if slice then
+                for _, b in ipairs(slice) do
+                    lines[#lines + 1] = b.line
+                    texts[#texts + 1] = b.text
+                end
+            else
+                local segs = p.cn_units and segment_chinese(env, p.cn_units) or nil
+                if segs and #segs > 0 then
+                    for _, sb in ipairs(segs) do
+                        local alts = {}
+                        if cursor ~= nil and cursor > sb.c0 and cursor <= sb.c1 then
+                            alts = query_alts(env, sb.code, sb.text, 5)
+                        end
+                        emit_block(sb.c0, sb.c1, sb.code, sb.text, false, alts)
+                    end
+                else
+                    local alts = {}
+                    if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
+                        alts = query_alts(env, p.code, p.text, 5)
+                    end
+                    emit_block(p.c0, p.c1, p.code, p.text, false, alts)
+                end
+            end
+        end
+    end
+
+    return table.concat(texts), table.concat(lines, "\n")
 end
 
 local function init(env)
@@ -384,6 +628,7 @@ end
 
 local function func(input, env)
     local ctx = env.engine.context
+    sync_plugin_en_dicts(ctx)
     local seg = not ctx.composition:empty() and ctx.composition:back() or nil
     local word = typed(ctx)
     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
@@ -409,19 +654,30 @@ local function func(input, env)
                 for rest in input:iter() do yield(rest) end
                 return
             end
-            local top = is_quanpin and quanpin_pick(env, word, tree) or nil
-            if top then
-                local alts = {}
-                if cand.text ~= top then alts[1] = cand.text end
-                ctx:set_property("nova_tree", english_tree(code, top, alts))
+            local pure_en, mixed_parts
+            if is_quanpin then pure_en, mixed_parts = quanpin_pick(env, word, tree) end
+            if mixed_parts then
+                local top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree)
+                ctx:set_property("nova_tree", new_tree)
                 ctx:set_property("nova_tree_input", ctx.input)
                 yield(Candidate("english", seg._start, seg._end, top, ""))
                 if cand.text ~= top then yield(cand) end
                 for rest in input:iter() do
                     if rest.text ~= top then yield(rest) end
                 end
-                -- 首选是拼起来的句子或原样字母时，整串是英文词的话补在后面。
                 if known and top ~= word then yield(Candidate("english", seg._start, seg._end, word, "")) end
+                return
+            end
+            if pure_en then
+                local alts = {}
+                if cand.text ~= pure_en then alts[1] = cand.text end
+                ctx:set_property("nova_tree", english_tree(code, pure_en, alts))
+                ctx:set_property("nova_tree_input", ctx.input)
+                yield(Candidate("english", seg._start, seg._end, pure_en, ""))
+                if cand.text ~= pure_en then yield(cand) end
+                for rest in input:iter() do
+                    if rest.text ~= pure_en then yield(rest) end
+                end
                 return
             end
             yield(cand)

@@ -31,68 +31,41 @@ FORBIDDEN_NON_HOOK_EXTS = {
 FORBIDDEN_HOOK_EXTS = FORBIDDEN_NON_HOOK_EXTS - {".lua"}
 MODEL_ONLY_EXTS = {".gguf", ".json"}
 README_MAX_BYTES = 256 * 1024
-NOVA_VERSION = "1.0.6"
+_SCHEMA_PATH = Path(__file__).resolve().parent / "plugin_schema.json"
+_SCHEMA = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+NOVA_VERSION = _SCHEMA["nova_version"]
 
 BANNED_LUA_APIS = [
     ("os.", re.compile(r"\bos\s*\.")),
     ("io.", re.compile(r"\bio\s*\.")),
+    ("package.", re.compile(r"\bpackage\s*\.")),
     ("require", re.compile(r"\brequire\b")),
     ("loadfile", re.compile(r"\bloadfile\b")),
     ("dofile", re.compile(r"\bdofile\b")),
     ("debug.", re.compile(r"\bdebug\s*\.")),
 ]
 
+_TYPE_DESCRIPTIONS = {
+    "shuangpin": "Double-pinyin key mapping table (two keys -> syllable).",
+    "aux": "Auxiliary shape-code table for character filtering.",
+    "table": "Shape-based input table (e.g. Wubi, Cangjie).",
+    "dict": "Custom word/phrase dictionary (lang: zh pinyin or lang: en English words).",
+    "theme": "UI appearance and color theme definition.",
+    "keymap": "Keybinding / shortcut override configuration.",
+    "phrase": "Custom quick-phrase expansion list (supports {{date}}/{{time}}/{{weekday}} templates).",
+    "hook": "Sandboxed Lua hook script (hook.lua) with Plugin API v2.",
+    "algebra": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin and shuangpin.",
+    "model": "Third-party GGUF language model (model.gguf and optional tokenizer JSON).",
+    "punct": "Custom symbol and punctuation table (symbols.yaml).",
+}
+
 PLUGIN_TYPES = {
-    "shuangpin": {
-        "description": "Double-pinyin key mapping table (two keys -> syllable).",
-        "required_files": ["keys.tsv"],
-        "optional_manifest_fields": ["semicolon", "keymap", "unreachable"],
-    },
-    "aux": {
-        "description": "Auxiliary shape-code table for character filtering.",
-        "required_files": ["aux.tsv"],
-        "optional_manifest_fields": [],
-    },
-    "table": {
-        "description": "Shape-based input table (e.g. Wubi, Cangjie).",
-        "required_files": ["table.tsv"],
-        "optional_manifest_fields": ["max_code_len", "alphabet", "delimiter"],
-    },
-    "dict": {
-        "description": "Custom word/phrase dictionary with pinyin and optional weight.",
-        "required_files": ["words.tsv"],
-        "optional_manifest_fields": [],
-    },
-    "theme": {
-        "description": "UI appearance and color theme definition.",
-        "required_files": [],
-        "optional_manifest_fields": ["appearance", "colors"],
-    },
-    "keymap": {
-        "description": "Keybinding / shortcut override configuration.",
-        "required_files": [],
-        "optional_manifest_fields": ["bindings"],
-    },
-    "phrase": {
-        "description": "Custom quick-phrase expansion list.",
-        "required_files": [],
-        "optional_manifest_fields": [],
-    },
-    "hook": {
-        "description": "Sandboxed Lua hook script (hook.lua) with Plugin API v2 (nova.settings, nova.storage, nova.lookup, nova.tree, nova.commit_text, nova.request_idle).",
-        "required_files": ["hook.lua"],
-        "optional_manifest_fields": ["hook_point", "priority", "settings"],
-    },
-    "algebra": {
-        "description": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin.",
-        "required_files": ["rules.tsv"],
-        "optional_manifest_fields": [],
-    },
-    "model": {
-        "description": "Third-party GGUF language model (model.gguf and optional tokenizer JSON).",
-        "required_files": ["model.gguf"],
-        "optional_manifest_fields": ["arch", "tokenizer", "context", "tau", "repick_tau", "eval"],
-    },
+    ptype: {
+        "description": _TYPE_DESCRIPTIONS.get(ptype, ""),
+        "required_files": [spec["required_file"]],
+        "optional_manifest_fields": list(spec["extra_manifest_keys"]),
+    }
+    for ptype, spec in _SCHEMA["types"].items()
 }
 
 
@@ -505,7 +478,7 @@ def cmd_schema(_args) -> int:
         "nova_version": NOVA_VERSION,
         "manifest_format": "YAML subset (top-level scalars, flow lists/maps, 2-space indented maps/lists)",
         "required_fields": list(REQUIRED_MANIFEST_KEYS),
-        "optional_fields": ["description", "homepage", "source", "min_nova", "settings"],
+        "optional_fields": ["description", "homepage", "source", "min_nova", "api_version", "priority", "hook_point", "capabilities", "settings"],
         "settings_types": {
             "bool": "{type: bool, label: \"...\", default: true|false, hint: \"...\"}",
             "slider": "{type: slider, label: \"...\", min: 0, max: 5, step: 0.5, default: 2.0, unit: \"秒\", hint: \"...\"}",
@@ -517,9 +490,11 @@ def cmd_schema(_args) -> int:
             "nova.storage.{get,set,all}",
             "nova.lookup(zrm_code, limit)", "nova.lookup_pinyin(py, limit)",
             "nova.layout(ctx)", "nova.sp_to_zrm(str, lid)", "nova.sp_initial(ch, lid)", "nova.sp_keys(lid)",
-            "nova.commit_text(text)",
+            "nova.commit_text(text)", "nova.clear_composition(ctx)",
             "nova.request_idle(ctx, delay_ms)", "nova.is_idle(ctx)", "on_idle(ctx)",
-            "nova.tree.{blocks,add_alts}",
+            "nova.set_alt_gate(opts)", "nova.alt_gate_allow(ctx)",
+            "nova.services.{register,unregister,get}",
+            "nova.tree.{blocks,add_alts,clear}",
             "nova.now_ms()", "nova.random(m, n)",
         ],
         "optional_files": ["README.md"],

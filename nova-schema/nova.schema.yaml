@@ -23,28 +23,6 @@ switches:
   # 输入方式。内部始终是自然码双拼：全拼和别家双拼都在 lua/nova_quanpin.lua 换成自然码，其余照双拼工作。
   - options: [zrm, flypy, mspy, sogou, quanpin]
     states: [自然码, 小鹤, 微软, 搜狗, 全拼]
-  # 全拼没打完的音节也参与候选（m、muq、zhon）。默认关，设置里打开。
-  - name: quanpin_partial
-    states: [关, 开]
-  # 双拼简拼：末尾单独一个声母键当简拼（l 出「了」，小鹤 iifjl 出「吃饭了」），见 lua/nova_quanpin.lua 的 sp_segment。
-  # 默认关，设置里打开。自然码打开它时也经过 nova_quanpin（按自然码插件的表），其余双拼本来就经过。
-  - name: sp_abbrev
-    states: [关, 开]
-  # 始终列出最后一个词的备选（没有焦点时数字键直接选它），见 lua/nova_last_alts.lua。默认关，设置里打开。
-  - name: last_alts
-    states: [关, 开]
-  # 全拼模糊音（只在全拼开关打开时生效）。nova_quanpin.lua 给音节附上同字节长的变体码，
-  # nova_sentences.lua 查询时合并；开关在设置面板里改，默认关。
-  - name: fuzzy_zcs
-    states: [关, 开]
-  - name: fuzzy_nasal
-    states: [关, 开]
-  - name: fuzzy_nl
-    states: [关, 开]
-  - name: fuzzy_fh
-    states: [关, 开]
-  - name: fuzzy_rl
-    states: [关, 开]
   # 中英混输：整串是一个英文词时出英文候选（lua/nova_english.lua）。默认开。
   - name: english
     states: [关, 开]
@@ -98,8 +76,6 @@ engine:
     - lua_filter@*nova_english
     # 单字组词学到的词（lua/nova_pairs.lua）排第 2 位。要在 GPT-2 之后：它会重写树里的备选。
     - lua_filter@*nova_pairs_filter
-    # 开关 last_alts（默认关）：没有焦点时最后一个词的备选总列出来，数字键直接选它。要在上面几个之后，见 lua/nova_last_alts.lua。
-    - lua_filter@*nova_last_alts
     - lua_filter@*nova_hooks*filter
     - uniquifier
     # 全拼、别家双拼时把候选的 preedit 换回打的字母（nova-windows#9），要在最后。
@@ -196,11 +172,10 @@ nova_lm:
   reading_weight: 0.5
   tau: 0.075
   sentences: 5
-  # GPT-2 按码逐字 beam 的宽度，也是 beam 拿去打分的整句数。5 → 20：6486 句逐键评测整句全对
-  # 80.5% → 82.2%（改好 150、改坏 43），标橙块确实写错的比例 80% → 88%，每键耗时不变。
-  # 40 时前缀树接近 2048 个节点的上限，满了就清空重算。
-  beam: 20
-  threads: 4
+  # GPT-2 按码逐字 beam 的宽度（活跃敲键自动用 20 控延迟，停顿重排展开至 32 供 SuperPool-36）。
+  beam: 32
+  # 0 表示按本机性能核（P-core）数量自动选择 4–8 线程，避免跨到能效核。
+  threads: 0
   context: 30
   # 距上次上屏超过这么多秒后清空上下文（避免陈旧前文污染新输入）；设为 0 关闭超时清空。
   # 不设太短：写同一篇东西时停下来想一两分钟很常见，上文清掉了整句全对会少不少（nova-eval 82.98% → 74.88%）。
@@ -208,3 +183,18 @@ nova_lm:
   # 人名、地名合成一个词块，只改分块不改字，见 nova-lm/README.md。模型里没有标注头时自动不做。
   # 6486 句逐键评测：人名整个成一块 57.2% → 70.3%，整句全对 5328 → 5329；每键平均多 0.57 ms。
   entity: true
+  # Stage-2 整句重排引擎（可选，启用 role: reranker 模型插件时自动接管）：
+  # 敲键时保持 Stage-1 <5ms 零卡顿，手停 reranker_idle_ms 后后台用重排大模型（优先 GPU）对扩容候选池做多信号整句精修。
+  reranker: ""
+  reranker_weight: 1.0
+  reranker_topk: 36
+  reranker_idle_ms: 120
+  reranker_context: 180
+  reranker_gpu: true
+  reranker_min_syllables: 3
+  # Stage-1 长文实体复制偏置 + 本地衰减个人实体软记忆（<0.1ms，100% 离线，无需 Stage-2 也能消歧长距人名/术语）。
+  copy_bias: true
+  copy_bias_scale: 1.0
+  personal_memory: true
+  # 可选：句级路由 LoRA 领域专家槽 sidecar GGUF（空串表示关闭，零开销）。
+  lora_bank: ""

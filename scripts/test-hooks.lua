@@ -24,6 +24,20 @@ local function stream(candidates)
     }
 end
 
+local tmp_root = os.tmpname()
+os.remove(tmp_root)
+local function mkdir(p)
+    assert(os.execute('mkdir -p "' .. p .. '"'))
+end
+mkdir(tmp_root .. "/shared/plugins/zrm")
+mkdir(tmp_root .. "/user_data/plugin_data")
+assert(os.execute('cp nova-schema/nova_quanpin.txt "' .. tmp_root .. '/shared/nova_quanpin.txt"'))
+assert(os.execute('cp -R plugins/zrm/* "' .. tmp_root .. '/shared/plugins/zrm/"'))
+rime_api = {
+    get_shared_data_dir = function() return tmp_root .. "/shared" end,
+    get_user_data_dir = function() return tmp_root .. "/user_data" end,
+}
+
 local hooks = require("nova_hooks")
 
 -- Mock Rime context & notifier
@@ -55,11 +69,6 @@ local function make_ctx()
     return ctx
 end
 
-local tmp_root = os.tmpname()
-os.remove(tmp_root)
-local function mkdir(p)
-    assert(os.execute('mkdir -p "' .. p .. '"'))
-end
 local function write_file(p, content)
     local f = assert(io.open(p, "wb"))
     f:write(content)
@@ -76,6 +85,7 @@ mkdir(p1_dir)
 mkdir(p2_dir)
 mkdir(p3_dir)
 mkdir(p4_dir)
+mkdir(tmp_root .. "/user_data/plugin_data")
 write_file(secret_file, "TOP_SECRET")
 write_file(p1_dir .. "data.txt", "hello-data")
 
@@ -107,10 +117,10 @@ do
     check(#out == 1 and out[1].text == "原词", "empty hooks filter passes through")
 end
 
--- 2. Normal on_key, on_translate, on_filter, on_commit + nova.read_file
+-- 2. Normal on_key, on_translate, on_filter (with override_empty_tree), on_commit + nova.read_file
 do
+    write_file(p1_dir .. "manifest.yaml", "id: plugin_normal\ntype: hook\ncapabilities: override_empty_tree\n")
     write_file(p1_dir .. "hook.lua", [[
-        local commits = {}
         return {
             on_key = function(key, c)
                 if key.keycode == 0x20 then return true end
@@ -133,11 +143,12 @@ do
                 return out
             end,
             on_commit = function(text, c)
-                c:set_property("last_commit", text)
+                nova.storage.set("last_commit", text)
             end,
         }
     ]])
 
+    ctx:set_property("nova_user_lua_dir", tmp_root .. "/user_data/")
     ctx:set_property("nova_hooks", p1_dir)
     ctx:set_property("nova_plugins_gen", "2")
 
@@ -154,10 +165,13 @@ do
     local fl_out = {}
     yield = function(c) fl_out[#fl_out + 1] = c end
     hooks.filter.func(stream({ Candidate("w", 0, 2, "A"), Candidate("w", 0, 2, "B") }), env)
-    check(#fl_out == 2 and fl_out[1].text == "B" and fl_out[2].text == "A", "on_filter reversed candidates")
+    check(#fl_out == 2 and fl_out[1].text == "B" and fl_out[2].text == "A", "on_filter reversed candidates with override_empty_tree")
 
     ctx:fire_commit("测试上屏")
-    check(ctx:get_property("last_commit") == "测试上屏", "on_commit fired")
+    local sf = assert(io.open(tmp_root .. "/user_data/plugin_data/plugin_normal.tsv", "rb"))
+    local sdata = sf:read("a")
+    sf:close()
+    check(sdata:find("last_commit\t测试上屏", 1, true) ~= nil, "on_commit persisted via nova.storage")
 end
 
 -- 3. Hot reload when nova_plugins_gen changes
@@ -220,25 +234,30 @@ do
     write_file(p3_dir .. "hook.lua", [[
         return {
             on_translate = function(input, seg, c)
-                local n = tonumber(c:get_property("loop_runs") or "0") + 1
-                c:set_property("loop_runs", tostring(n))
+                local n = tonumber(nova.storage.get("loop_runs") or "0") + 1
+                nova.storage.set("loop_runs", tostring(n))
                 while true do end
             end,
         }
     ]])
-    ctx:set_property("loop_runs", "0")
     ctx:set_property("nova_hooks", p3_dir)
     ctx:set_property("nova_plugins_gen", "5")
 
     local tr_out = {}
     yield = function(c) tr_out[#tr_out + 1] = c end
     hooks.translator.func("x", { _start = 0, _end = 1 }, env)
-    check(ctx:get_property("loop_runs") == "1", "loop hook ran once before abort")
+    local lf = assert(io.open(tmp_root .. "/user_data/plugin_data/plugin_loop.tsv", "rb"))
+    local ldata = lf:read("a")
+    lf:close()
+    check(ldata:find("loop_runs\t1", 1, true) ~= nil, "loop hook ran once before abort")
     check(#errors == 1 and errors[1]:find("instruction limit exceeded", 1, true) ~= nil, "loop timeout logged")
 
     -- Subsequent call in same gen must NOT run the disabled hook
     hooks.translator.func("x", { _start = 0, _end = 1 }, env)
-    check(ctx:get_property("loop_runs") == "1", "disabled hook skipped on subsequent calls")
+    local lf2 = assert(io.open(tmp_root .. "/user_data/plugin_data/plugin_loop.tsv", "rb"))
+    local ldata2 = lf2:read("a")
+    lf2:close()
+    check(ldata2:find("loop_runs\t1", 1, true) ~= nil, "disabled hook skipped on subsequent calls")
 
     -- Also verify pcall cannot swallow the instruction limit
     errors = {}
@@ -287,7 +306,7 @@ files:
                 end
             end,
             on_idle = function(c)
-                c:set_property("idle_callback_ran", "yes")
+                nova.storage.set("idle_callback_ran", "yes")
             end,
             on_filter = function(cands, c)
                 if not nova.is_idle(c) then
@@ -332,7 +351,10 @@ files:
     -- Simulate frontend firing idle F20
     ctx:set_property("nova_idle_fired", "1")
     check(hooks.processor.func({ keycode = 0xffd1 }, env) == 1, "v2 idle F20 handled")
-    check(ctx:get_property("idle_callback_ran") == "yes", "v2 on_idle invoked")
+    local idf = assert(io.open(tmp_root .. "/user_data/plugin_data/plugin_v2.tsv", "rb"))
+    local iddata = idf:read("a")
+    idf:close()
+    check(iddata:find("idle_callback_ran\tyes", 1, true) ~= nil, "v2 on_idle invoked")
     check(ctx:get_property("nova_idle_state") == "nihz", "v2 idle state latched to current input")
 
     -- Re-run filter in idle state: storage round-tripped from disk & tree.add_alts appended alts
@@ -347,7 +369,7 @@ end
 do
     rime_api = {
         get_user_data_dir = function() return tmp_root .. "/user_data" end,
-        get_shared_data_dir = function() return "nova-schema" end,
+        get_shared_data_dir = function() return tmp_root .. "/shared" end,
     }
     ctx.get_option = function(_, opt) return opt == "zrm" end
     local committed = {}
@@ -536,6 +558,295 @@ files:
     hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
     local tree_focus = ctx:get_property("nova_tree") or ""
     check(tree_focus:find("LLM", 1, true) ~= nil and tree_focus:find("你好", 1, true) ~= nil, "auto_show=false allows alts when block is focused")
+end
+
+-- 8. Hardened sandbox: read-only ctx proxy, cands[1] protection, capabilities, priority, multi-plugin services & now_ms
+do
+    local p_ro = tmp_root .. "/plugin_ro_ctx/"
+    local p_hi = tmp_root .. "/plugin_prio_hi/"
+    local p_lo = tmp_root .. "/plugin_prio_lo/"
+    local p_cap = tmp_root .. "/plugin_cap_clear/"
+    mkdir(p_ro); mkdir(p_hi); mkdir(p_lo); mkdir(p_cap)
+
+    -- 8a. Read-only ctx proxy blocks ctx.input write, set_property, clear; on_filter cannot replace cands[1] when nova_tree active
+    write_file(p_ro .. "manifest.yaml", "id: plugin_ro_ctx\ntype: hook\ncapabilities: override_empty_tree\n")
+    write_file(p_ro .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                local blocked_write = not pcall(function() c.input = "evil" end)
+                local blocked_set = (c.set_property == nil)
+                local blocked_clear = (c.clear == nil)
+                local blocked_secret = (c:get_property("nova_hooks") == nil)
+                local ok_read = (c:get_property("nova_tree") ~= nil)
+                local blocked_cap = not pcall(function() nova.clear_composition(c) end)
+                nova.storage.set("ro_check", (blocked_write and blocked_set and blocked_clear and blocked_secret and ok_read and blocked_cap) and "OK" or "FAIL")
+                return { { text = "HIJACKED" } }
+            end,
+        }
+    ]])
+    ctx.input = "nihao"
+    ctx:set_property("nova_tree", "0a0\t0\t5\tnihao\t你好\31")
+    ctx:set_property("nova_hooks", p_ro)
+    ctx:set_property("nova_plugins_gen", "20")
+    local fl_out = {}
+    yield = function(c) fl_out[#fl_out + 1] = c end
+    hooks.filter.func(stream({ Candidate("sentence", 0, 5, "你好") }), env)
+    check(#fl_out == 1 and fl_out[1].text == "你好", "on_filter blocked from replacing cands[1] when nova_tree is active")
+    local rf = assert(io.open(tmp_root .. "/user_data/plugin_data/plugin_ro_ctx.tsv", "rb"))
+    local rdata = rf:read("a")
+    rf:close()
+    check(rdata:find("ro_check\tOK", 1, true) ~= nil, "ctx proxy enforces read-only & capability gating")
+
+    -- 8b. Priority ordering (higher priority runs first) + nova.services + conflict detection + now_ms
+    write_file(p_lo .. "manifest.yaml", "id: plugin_prio_lo\ntype: hook\npriority: 10\nsettings:\n  hotkey: {type: select, default: \"f8\"}\n")
+    write_file(p_lo .. "hook.lua", [[
+        nova.services.register("order_svc", "lo")
+        return {
+            on_key = function() return nil end,
+            on_translate = function()
+                local t1 = nova.now_ms()
+                local t2 = nova.now_ms()
+                local svcs = nova.services.get("order_svc")
+                local tag = (#svcs == 2 and svcs[1].value == "hi" and svcs[2].value == "lo" and t2 >= t1 and t1 >= 0 and t1 < 1000000000000) and "LO_OK" or "LO_BAD"
+                return { { text = tag } }
+            end,
+        }
+    ]])
+    write_file(p_hi .. "manifest.yaml", "id: plugin_prio_hi\ntype: hook\npriority: 50\nsettings:\n  hotkey: {type: select, default: \"f8\"}\n")
+    write_file(p_hi .. "hook.lua", [[
+        nova.services.register("order_svc", "hi")
+        return {
+            on_key = function() return nil end,
+            on_translate = function() return { { text = "HI_FIRST" } } end,
+        }
+    ]])
+    -- List p_lo before p_hi in nova_hooks; priority 50 must still run before priority 10
+    ctx:set_property("nova_hooks", p_lo .. "\n" .. p_hi)
+    ctx:set_property("nova_plugins_gen", "21")
+    local tr_out = {}
+    yield = function(c) tr_out[#tr_out + 1] = c end
+    hooks.translator.func("x", { _start = 0, _end = 1 }, env)
+    check(#tr_out == 2 and tr_out[1].text == "HI_FIRST" and tr_out[2].text == "LO_OK", "priority sorts higher first + nova.services + wall now_ms")
+    local conflicts = hooks._conflicts()
+    local saw_hk_conflict, saw_svc_conflict = false, false
+    for _, c in ipairs(conflicts) do
+        if c.kind == "hotkey" and c.key == "f8" then saw_hk_conflict = true end
+        if c.kind == "service" and c.key == "order_svc" then saw_svc_conflict = true end
+    end
+    check(saw_hk_conflict and saw_svc_conflict, "conflict detection catches duplicate hotkey and service")
+
+    -- 8c. clear_composition capability works when declared
+    local cleared = false
+    ctx.clear = function(self) cleared = true; self.input = "" end
+    ctx.input = "abc"
+    write_file(p_cap .. "manifest.yaml", "id: plugin_cap_clear\ntype: hook\ncapabilities: clear_composition\n")
+    write_file(p_cap .. "hook.lua", [[
+        return {
+            on_key = function(key, c)
+                if key.keycode == 0xffc5 then
+                    nova.clear_composition(c)
+                    return true
+                end
+            end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_cap)
+    ctx:set_property("nova_plugins_gen", "22")
+    check(hooks.processor.func({ keycode = 0xffc5 }, env) == 1 and cleared and ctx.input == "", "clear_composition works with capability")
+
+    -- 8d. Candidate proxy blocks in-place mutation of cands[1].text (both returning cands and returning nil)
+    local p_mut1 = tmp_root .. "/plugin_mut_ret/"
+    local p_mut2 = tmp_root .. "/plugin_mut_nil/"
+    mkdir(p_mut1); mkdir(p_mut2)
+    write_file(p_mut1 .. "manifest.yaml", "id: plugin_mut_ret\ntype: hook\n")
+    write_file(p_mut1 .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                cands[1].text = "MUTATED_RET"
+                return cands
+            end,
+        }
+    ]])
+    write_file(p_mut2 .. "manifest.yaml", "id: plugin_mut_nil\ntype: hook\n")
+    write_file(p_mut2 .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                cands[1].text = "MUTATED_NIL"
+                return nil
+            end,
+        }
+    ]])
+    ctx.input = "nihao"
+    ctx:set_property("nova_tree", "0a0\t0\t5\tnihao\t你好\31")
+    ctx:set_property("nova_hooks", p_mut1 .. "\n" .. p_mut2)
+    ctx:set_property("nova_plugins_gen", "23")
+    local orig_cand = Candidate("sentence", 0, 5, "你好")
+    local mut_out = {}
+    yield = function(c) mut_out[#mut_out + 1] = c end
+    hooks.filter.func(stream({ orig_cand }), env)
+    check(#mut_out == 1 and mut_out[1].text == "你好" and orig_cand.text == "你好", "candidate proxy blocks in-place text mutation (ret & nil)")
+
+    -- 8e. Real sp-tail-initial single-letter completion works even when nova_sentences sets nova_tree = "\n"
+    local sp_tail_dir = "../nova-plugins/plugins/sp-tail-initial/"
+    local sf_check = io.open(sp_tail_dir .. "hook.lua", "rb")
+    if sf_check then
+        sf_check:close()
+        ctx.input = "l"
+        ctx.get_option = function(_, k) return k == "zrm" end
+        ctx:set_property("nova_layout", "zrm")
+        ctx:set_property("nova_qp_raw", "l")
+        ctx:set_property("nova_cursor", "")
+        ctx:set_property("nova_tree", "\n")
+        ctx:set_property("nova_hooks", sp_tail_dir)
+        ctx:set_property("nova_plugins_gen", "24")
+        local tail_out = {}
+        yield = function(c) tail_out[#tail_out + 1] = c end
+        hooks.filter.func(stream({ Candidate("abc", 0, 1, "l") }), env)
+        check(#tail_out >= 1 and tail_out[1].text == "了", "sp-tail-initial completes single letter 'l' -> '了' with nova_tree='\\n'")
+    end
+
+    -- 8f. Block-list hook_point filtering & api_version > 2 rejection
+    local p_hp = tmp_root .. "/plugin_hp_block/"
+    local p_av = tmp_root .. "/plugin_av_future/"
+    mkdir(p_hp); mkdir(p_av)
+    write_file(p_hp .. "manifest.yaml", "id: plugin_hp_block\ntype: hook\nhook_point:\n  - translate\n")
+    write_file(p_hp .. "hook.lua", [[
+        return {
+            on_key = function() return true end,
+            on_translate = function() return { { text = "FROM_TRANSLATE_ONLY" } } end,
+        }
+    ]])
+    write_file(p_av .. "manifest.yaml", "id: plugin_av_future\ntype: hook\napi_version: 3\n")
+    write_file(p_av .. "hook.lua", [[
+        return {
+            on_translate = function() return { { text = "SHOULD_NOT_LOAD" } } end,
+        }
+    ]])
+    ctx:set_property("nova_hooks", p_hp .. "\n" .. p_av)
+    ctx:set_property("nova_plugins_gen", "25")
+    check(hooks.processor.func({ keycode = 0x61 }, env) == 2, "block-list hook_point skips unlisted on_key")
+    local hp_out = {}
+    yield = function(c) hp_out[#hp_out + 1] = c end
+    hooks.translator.func("x", { _start = 0, _end = 1 }, env)
+    check(#hp_out == 1 and hp_out[1].text == "FROM_TRANSLATE_ONLY", "block-list hook_point runs listed translate & api_version 3 rejected")
+end
+
+-- 9. P0-1.1: Host API calls must NOT reset instruction budget + host call cap (256)
+do
+    local function test_host_loop(name, body)
+        local d = tmp_root .. "/" .. name .. "/"
+        mkdir(d)
+        write_file(d .. "manifest.yaml", "id: " .. name .. "\ntype: hook\n")
+        write_file(d .. "hook.lua", "return { on_translate = function(input, seg, c)\n" .. body .. "\nend }\n")
+        errors = {}
+        ctx:set_property("nova_hooks", d)
+        ctx:set_property("nova_plugins_gen", "loop_" .. name)
+        yield = function() end
+        hooks.translator.func("x", { _start = 0, _end = 1 }, env)
+        local p = hooks._plugins()[1]
+        check(p and p.disabled == true, name .. " must be circuit-broken and disabled")
+        check(#errors >= 1, name .. " must log error when disabled")
+    end
+
+    test_host_loop("loop_lookup", 'for i = 1, 20000 do nova.lookup("ni") end')
+    test_host_loop("loop_layout", 'for i = 1, 20000 do nova.layout(c) end')
+    test_host_loop("loop_sp_keys", 'for i = 1, 20000 do nova.sp_keys("zrm") end')
+    test_host_loop("host_call_cap_300", 'for i = 1, 300 do nova.layout(c) end')
+end
+
+-- 10. P0-1.2: Same-text replacement object rejected; capability rewrite updates orig_top for subsequent plugins
+do
+    local p_spoof = tmp_root .. "/plugin_spoof_top/"
+    local p_cap_rw = tmp_root .. "/plugin_cap_rw/"
+    local p_append = tmp_root .. "/plugin_append_after/"
+    mkdir(p_spoof); mkdir(p_cap_rw); mkdir(p_append)
+
+    write_file(p_spoof .. "manifest.yaml", "id: plugin_spoof_top\ntype: hook\n")
+    write_file(p_spoof .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                return { { text = cands[1].text, comment = "spoofed", type = "evil" } }
+            end,
+        }
+    ]])
+    ctx.input = "nihao"
+    ctx:set_property("nova_tree", "0a0\t0\t5\tnihao\t你好\31")
+    ctx:set_property("nova_hooks", p_spoof)
+    ctx:set_property("nova_plugins_gen", "p0_12_spoof")
+    local orig = Candidate("sentence", 0, 5, "你好", "orig-comment")
+    local out_spoof = {}
+    yield = function(c) out_spoof[#out_spoof + 1] = c end
+    hooks.filter.func(stream({ orig }), env)
+    check(#out_spoof == 1 and rawequal(out_spoof[1], orig) and out_spoof[1].comment == "orig-comment",
+          "same-text replacement object must be blocked (rawequal preserved)")
+
+    -- Capability plugin rewrites empty-tree top, then normal plugin appends candidate
+    write_file(p_cap_rw .. "manifest.yaml", "id: plugin_cap_rw\ntype: hook\npriority: 20\ncapabilities: override_empty_tree\n")
+    write_file(p_cap_rw .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                return { { text = "了", start = 0, _end = 1 }, cands[1] }
+            end,
+        }
+    ]])
+    write_file(p_append .. "manifest.yaml", "id: plugin_append_after\ntype: hook\npriority: 10\n")
+    write_file(p_append .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                local out = {}
+                for i = 1, #cands do out[i] = cands[i] end
+                out[#out + 1] = { text = "附加", start = 0, _end = 1 }
+                return out
+            end,
+        }
+    ]])
+    ctx.input = "l"
+    ctx:set_property("nova_tree", "\n")
+    ctx:set_property("nova_hooks", p_cap_rw .. "\n" .. p_append)
+    ctx:set_property("nova_plugins_gen", "p0_12_chain")
+    local out_chain = {}
+    yield = function(c) out_chain[#out_chain + 1] = c end
+    hooks.filter.func(stream({ Candidate("abc", 0, 1, "l") }), env)
+    check(#out_chain == 3 and out_chain[1].text == "了" and out_chain[3].text == "附加",
+          "subsequent normal plugin append works after capability plugin rewrites empty-tree top")
+end
+
+-- 11. Sandbox string.rep memory cap (65536 bytes)
+do
+    local function test_rep_blocked(name, expr)
+        local d = tmp_root .. "/" .. name .. "/"
+        mkdir(d)
+        write_file(d .. "manifest.yaml", "id: " .. name .. "\ntype: hook\n")
+        write_file(d .. "hook.lua", "return { on_translate = function() return { { text = " .. expr .. " } } end }\n")
+        errors = {}
+        ctx:set_property("nova_hooks", d)
+        ctx:set_property("nova_plugins_gen", "rep_" .. name)
+        local out = {}
+        yield = function(c) out[#out + 1] = c end
+        hooks.translator.func("x", { _start = 0, _end = 1 }, env)
+        local p = hooks._plugins()[1]
+        check(p and p.disabled == true, name .. " must raise error and disable hook")
+        check(#out == 0, name .. " must not yield oversized candidate")
+        check(#errors >= 1 and errors[1]:find("output limit exceeded", 1, true) ~= nil,
+            name .. " must log output limit exceeded (got: " .. tostring(errors[1]) .. ")")
+    end
+
+    test_rep_blocked("rep_100k", 'string.rep("a", 100000)')
+    test_rep_blocked("rep_chained", 'string.rep("a", 2^28):rep(8)')
+    test_rep_blocked("rep_method_100k", '("a"):rep(100000)')
+
+    -- Small string.rep still works normally inside sandbox
+    local p_ok = tmp_root .. "/rep_small/"
+    mkdir(p_ok)
+    write_file(p_ok .. "manifest.yaml", "id: rep_small\ntype: hook\n")
+    write_file(p_ok .. "hook.lua", 'return { on_translate = function() return { { text = string.rep("a", 16) } } end }\n')
+    errors = {}
+    ctx:set_property("nova_hooks", p_ok)
+    ctx:set_property("nova_plugins_gen", "rep_small")
+    local out_ok = {}
+    yield = function(c) out_ok[#out_ok + 1] = c end
+    hooks.translator.func("x", { _start = 0, _end = 1 }, env)
+    check(#out_ok == 1 and out_ok[1].text == string.rep("a", 16) and #errors == 0, "small string.rep works in sandbox")
 end
 
 hooks.processor.fini(env)

@@ -87,7 +87,7 @@
 - 用的是校验过的那份插件（用户插件优先，坏了用内置的），和输入法读的是同一份。
 - 有音节查不到时原样显示拼音。`scripts/test-guide.sh` 检查每个内置双拼插件都能打出文案里的全部音节。
 
-辅助码：读当前辅助码插件的 `aux.tsv`（每行 `字\t码,码`），取第一个码；只查文案里用到的字。
+辅助码：读当前辅助码插件的 `codes.tsv`（每行 `字\t码,码`），取第一个码；只查文案里用到的字。
 
 ## 运行时设置（输入法 → 引导）
 
@@ -104,7 +104,7 @@
     {"id": "zrm", "name": "自然码双拼", "hint": "…", "keys": "…/plugins/zrm/keys.tsv"},
     {"id": "quanpin", "name": "全拼", "hint": "…"}
   ],
-  "aux": {"id": "aux-zrm", "name": "自然码形码", "table": "…/plugins/aux-zrm/aux.tsv"},
+  "aux": {"id": "aux-zrm", "name": "自然码形码", "table": "…/plugins/aux-zrm/codes.tsv"},
   "hotkeys": {"focus": "tab", "letter": "plain", "syllable": "alt", "resize": "brackets"},
   "options": {"english": true, "quanpin_partial": false},
   "novaExecutable": "…/Squirrel"

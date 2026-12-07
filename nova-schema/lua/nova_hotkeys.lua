@@ -39,6 +39,22 @@ local BINDING_ACTIONS = {
     toggle_full_shape = true,
     page = true,
     select_char = true,
+    commit = true,
+    select_num = true,
+    delete_word = true,
+    home = true,
+    ["end"] = true,
+    cycle_alt = true,
+}
+
+local DIRECTIONAL_ACTIONS = {
+    letter = true,
+    syllable = true,
+    focus = true,
+    resize = true,
+    page = true,
+    select_char = true,
+    cycle_alt = true,
 }
 
 local DEFAULT = {
@@ -60,6 +76,20 @@ local KEY_CODES = {
     bracketleft = BRACKET_LEFT, bracket_left = BRACKET_LEFT,
     bracketright = BRACKET_RIGHT, bracket_right = BRACKET_RIGHT,
     semicolon = 0x3b, minus = 0x2d, equal = 0x3d, slash = 0x2f, backslash = 0x5c,
+    f1 = 0xffbe, f2 = 0xffbf, f3 = 0xffc0, f4 = 0xffc1,
+    f5 = 0xffc2, f6 = 0xffc3, f7 = 0xffc4, f8 = 0xffc5,
+    f9 = 0xffc6, f10 = 0xffc7, f11 = 0xffc8, f12 = 0xffc9,
+}
+
+local NO_MOD_KEYS = {
+    left = true, right = true, up = true, down = true,
+    home = true, ["end"] = true,
+    page_up = true, pageup = true, pgup = true,
+    page_down = true, pagedown = true, pgdn = true,
+    delete = true, del = true,
+    f1 = true, f2 = true, f3 = true, f4 = true,
+    f5 = true, f6 = true, f7 = true, f8 = true,
+    f9 = true, f10 = true, f11 = true, f12 = true,
 }
 
 local function make_sig(ctrl, alt, shift, code)
@@ -77,7 +107,7 @@ local function key_sig(key)
 end
 
 local function trim(s)
-    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+    return (s:gsub("^[ \t]+", ""):gsub("[ \t]+$", ""))
 end
 
 local function unquote(s)
@@ -92,7 +122,7 @@ end
 
 local function parse_key_spec(spec)
     spec = trim(spec)
-    if spec == "" then return nil end
+    if spec == "" then return nil, "empty key spec" end
     local ctrl, alt, shift = false, false, false
     local parts = {}
     if spec == "+" then
@@ -109,7 +139,7 @@ local function parse_key_spec(spec)
             start = pos + 1
         end
     end
-    if #parts == 0 then return nil end
+    if #parts == 0 then return nil, "empty key spec" end
     for i = 1, #parts - 1 do
         local mod = trim(parts[i]):lower()
         if mod == "ctrl" or mod == "control" then
@@ -119,11 +149,11 @@ local function parse_key_spec(spec)
         elseif mod == "shift" then
             shift = true
         else
-            return nil
+            return nil, "unknown modifier '" .. mod .. "'"
         end
     end
     local key_part = trim(parts[#parts])
-    if key_part == "" then return nil end
+    if key_part == "" then return nil, "missing key name" end
     local lower = key_part:lower()
     local code = KEY_CODES[lower]
     if not code and lower == "iso_left_tab" then
@@ -133,48 +163,128 @@ local function parse_key_spec(spec)
         local b = string.byte(key_part)
         if b >= 0x21 and b <= 0x7e then code = b end
     end
-    if not code then return nil end
-    return make_sig(ctrl, alt, shift, code)
+    if not code then return nil, "unparseable key '" .. key_part .. "'" end
+    if not NO_MOD_KEYS[lower] and not (ctrl or alt) then
+        return nil, "key '" .. spec .. "' requires ctrl or alt modifier"
+    end
+    return make_sig(ctrl, alt, shift, code), nil
 end
 
 local loaded_stamp = nil
 local plugin_presets = {}
 local plugin_bindings = {}
+local plugin_preset_owners = {}
+local plugin_binding_owners = {}
+local conflicts = {}
 
-local function load_keys_yaml(path)
+local function plugin_id_from_dir(dir)
+    local trimmed = dir:gsub("[/\\]+$", "")
+    return trimmed:match("([^/\\]+)$") or trimmed
+end
+
+local function parse_action_spec(val)
+    local colon = val:find(":", 1, true)
+    local act, step_str
+    if colon then
+        act = val:sub(1, colon - 1)
+        step_str = val:sub(colon + 1)
+    else
+        act = val
+    end
+    if not BINDING_ACTIONS[act] then
+        return nil, nil, "unknown action '" .. act .. "'"
+    end
+    if act == "select_num" then
+        if step_str and step_str:match("^[1-9]$") then
+            return act, tonumber(step_str), nil
+        end
+        return nil, nil, "invalid step for '" .. act .. "'"
+    elseif DIRECTIONAL_ACTIONS[act] then
+        if not step_str then
+            return act, 1, nil
+        elseif step_str == "1" or step_str == "-1" then
+            return act, tonumber(step_str), nil
+        end
+        return nil, nil, "invalid step for '" .. act .. "'"
+    else
+        if not step_str then
+            return act, 1, nil
+        end
+        return nil, nil, "action '" .. act .. "' takes no step"
+    end
+end
+
+local function load_keys_yaml(path, owner_id)
     local f = io.open(path, "rb")
     if not f then return end
     local content = f:read("*a")
     f:close()
     if not content then return end
+    content = content:gsub("^\xEF\xBB\xBF", "")
     local in_bindings = false
+    local line_no = 0
     for raw_line in content:gmatch("[^\n]+") do
+        line_no = line_no + 1
         local line = raw_line:gsub("\r$", "")
-        if not line:match("^%s*$") and not line:match("^%s*#") then
-            line = line:gsub("%s+#.*$", "")
-            local indent, rest = line:match("^(%s*)(.*)$")
-            local k, v = rest:match("^([^:]+):(.*)$")
-            if k then
-                k = unquote(trim(k))
-                v = unquote(trim(v))
-                if #indent == 0 then
-                    if k == "bindings" and v == "" then
-                        in_bindings = true
-                    else
-                        in_bindings = false
-                        if PRESET_SET[k] and PRESET_SET[k][v] then
-                            plugin_presets[k] = v
+        if not line:match("^[ \t]*$") and not line:match("^[ \t]*#") then
+            line = line:gsub("[ \t]+#.*$", "")
+            local indent, rest = line:match("^([ \t]*)(.*)$")
+            if indent:find("\t", 1, true) then
+                if log and log.warning then
+                    log.warning(string.format("nova_hotkeys: ignoring tab-indented line %d in '%s'", line_no, owner_id))
+                end
+            else
+                local k, v = rest:match("^([^:]+):(.*)$")
+                if k then
+                    k = unquote(trim(k))
+                    local v_raw = trim(v)
+                    v = unquote(v_raw)
+                    if #indent == 0 then
+                        if k == "bindings" and v_raw == "" then
+                            in_bindings = true
+                        else
+                            in_bindings = false
+                            if PRESET_SET[k] and PRESET_SET[k][v] then
+                                if plugin_preset_owners[k] and plugin_preset_owners[k] ~= owner_id then
+                                    conflicts[#conflicts + 1] = {
+                                        kind = "preset",
+                                        key = k,
+                                        prev = plugin_preset_owners[k],
+                                        curr = owner_id,
+                                    }
+                                    if log and log.warning then
+                                        log.warning(string.format("nova_hotkeys: preset conflict on '%s' between '%s' and '%s'", k, plugin_preset_owners[k], owner_id))
+                                    end
+                                end
+                                plugin_presets[k] = v
+                                plugin_preset_owners[k] = owner_id
+                            end
                         end
-                    end
-                elseif in_bindings then
-                    local sig = parse_key_spec(k)
-                    local act, step_str = v:match("^([%w_]+):([+-]?%d+)$")
-                    if not act then act = v:match("^([%w_]+)$") end
-                    if sig and act and BINDING_ACTIONS[act] then
-                        plugin_bindings[sig] = {
-                            action = act,
-                            step = step_str and tonumber(step_str) or 1,
-                        }
+                    elseif in_bindings then
+                        local sig, err = parse_key_spec(k)
+                        local act, step, act_err = parse_action_spec(v)
+                        if sig and act then
+                            if plugin_binding_owners[sig] and plugin_binding_owners[sig] ~= owner_id then
+                                conflicts[#conflicts + 1] = {
+                                    kind = "binding",
+                                    key = k,
+                                    sig = sig,
+                                    prev = plugin_binding_owners[sig],
+                                    curr = owner_id,
+                                }
+                                if log and log.warning then
+                                    log.warning(string.format("nova_hotkeys: keybinding conflict on '%s' between '%s' and '%s'", k, plugin_binding_owners[sig], owner_id))
+                                end
+                            end
+                            plugin_bindings[sig] = {
+                                action = act,
+                                step = step,
+                            }
+                            plugin_binding_owners[sig] = owner_id
+                        elseif log and log.warning then
+                            local reason = err or act_err
+                            log.warning(string.format("nova_hotkeys: ignoring invalid binding '%s: %s' in '%s' (%s)", k, v, owner_id, reason))
+                        end
                     end
                 end
             end
@@ -190,11 +300,14 @@ local function sync(ctx)
     loaded_stamp = stamp
     plugin_presets = {}
     plugin_bindings = {}
+    plugin_preset_owners = {}
+    plugin_binding_owners = {}
+    conflicts = {}
     if dirs == "" then return end
     for dir in dirs:gmatch("[^\r\n]+") do
         if dir ~= "" then
             local path = dir:match("[/\\]$") and dir or (dir .. "/")
-            load_keys_yaml(path .. "keys.yaml")
+            load_keys_yaml(path .. "keys.yaml", plugin_id_from_dir(path))
         end
     end
 end
@@ -251,4 +364,7 @@ local function action(key, ctx)
     return nil, step, class
 end
 
-return { action = action }
+return {
+    action = action,
+    _conflicts = function() return conflicts end,
+}

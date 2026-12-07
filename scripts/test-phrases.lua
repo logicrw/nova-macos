@@ -99,11 +99,88 @@ assert_list(query("abc"), { "用户首选", "重复词" }, "user phrases preserv
 assert_list(query("uonly"), { "仅用户" }, "user-only preserved")
 
 -- 4. Bumping nova_plugins_gen with updated phrases.tsv reloads immediately.
-write_file(p1_dir .. "phrases.tsv", "热更新词\thot\n")
+write_file(p1_dir .. "phrases.tsv", "热更新词\thot\n日期 {{date}} {{weekday}}\tdyn\n")
 context:set_property("nova_plugins_gen", "4")
 context:set_property("nova_phrases_dirs", p1_dir .. "\n")
 assert_list(query("hot"), { "热更新词" }, "hot reload on gen bump")
 assert_list(query("pone"), {}, "old p1 phrase gone after reload")
+local dyn = query("dyn")
+assert(#dyn == 1 and dyn[1]:match("^日期 %d%d%d%d%-%d%d%-%d%d 星期"), "dynamic template expanded: " .. tostring(dyn[1]))
+
+-- 5. Punct plugin symbols.yaml: inline list containing '#', block list, rejecting non-'/' keys, and English collision suppression
+local punct_dir = tmp_root .. "/punct1/"
+assert(os.execute('mkdir -p "' .. punct_dir .. '"'))
+write_file(punct_dir .. "symbols.yaml", [[
+name: should_be_ignored
+'/fh': [ §, #, ※ ] # trailing comment
+'/blk':
+  - "★"
+  - "☆"
+'/pen': "✎"
+'/k': "👌"
+'/open': "x"
+'/uu': "y"
+]])
+context:set_property("nova_punct_dirs", punct_dir .. "\n")
+context:set_property("nova_plugins_gen", "5")
+assert_list(query("ofh"), { "§", "#", "※" }, "punct inline list preserves '#' symbol")
+assert_list(query("oblk"), { "★", "☆" }, "punct block list parsed")
+assert_list(query("oname"), {}, "punct ignores non-'/' keys like name:")
+assert_list(query("oopen"), {}, "punct ignores /o* category")
+assert_list(query("ouu"), {}, "punct ignores /u* category")
+
+-- English words ('open', 'ok') must not be beaten by punct symbols regardless of english option state.
+context.options.english = true
+assert_list(query("open"), {}, "punct suppresses 'open' when english=true")
+assert_list(query("ok"), {}, "punct suppresses 'ok' when english=true")
+assert_list(query("ofh"), { "§", "#", "※" }, "punct keeps 'ofh' when english=true")
+
+context.options.english = false
+assert_list(query("open"), {}, "punct suppresses 'open' when english=false")
+assert_list(query("ok"), {}, "punct suppresses 'ok' when english=false")
+assert_list(query("ofh"), { "§", "#", "※" }, "punct keeps 'ofh' when english=false")
+
+-- 6. UTF-8 BOM stripping in symbols.yaml, phrases.tsv, and nova_phrases.txt
+local bom = "\xef\xbb\xbf"
+local punct_bom_dir = tmp_root .. "/punct_bom/"
+assert(os.execute('mkdir -p "' .. punct_bom_dir .. '"'))
+write_file(punct_bom_dir .. "symbols.yaml", bom .. "'/bomcat': [ \"①\", \"②\" ]\n'/sec': \"③\"\n")
+context:set_property("nova_punct_dirs", punct_bom_dir .. "\n")
+context:set_property("nova_plugins_gen", "6")
+assert_list(query("obomcat"), { "①", "②" }, "BOM-prefixed symbols.yaml preserves first /... category")
+assert_list(query("osec"), { "③" }, "BOM-prefixed symbols.yaml parses subsequent category")
+
+write_file(p1_dir .. "phrases.tsv", bom .. "BOM插件词\tbomp\n")
+write_file(user_dir .. "/nova_phrases.txt", bom .. "BOM用户词\tbomu\n")
+context:set_property("nova_phrases_reload", "1")
+context:set_property("nova_plugins_gen", "7")
+assert_list(query("bomp"), { "BOM插件词" }, "BOM-prefixed phrases.tsv preserves first line")
+assert_list(query("bomu"), { "BOM用户词" }, "BOM-prefixed nova_phrases.txt preserves first line")
+
+-- 7. Graceful fallback when nova_english fails to load
+do
+    local orig_loaded_en = package.loaded["nova_english"]
+    local orig_loaded_ph = package.loaded["nova_phrases"]
+    local orig_preload_en = package.preload["nova_english"]
+    package.loaded["nova_english"] = nil
+    package.loaded["nova_phrases"] = nil
+    package.preload["nova_english"] = function() error("boom") end
+
+    local ok, phrases_no_en = pcall(require, "nova_phrases")
+    assert(ok and type(phrases_no_en) == "table", "nova_phrases loads when nova_english fails: " .. tostring(phrases_no_en))
+    context:set_property("nova_punct_dirs", punct_dir .. "\n")
+    context:set_property("nova_plugins_gen", "8")
+    phrases_no_en.init(env)
+    local seg = { start = 0, _end = 3, has_tag = function(_, tag) return tag == "abc" end }
+    local out = {}
+    yield = function(c) out[#out + 1] = c.text end
+    phrases_no_en.func("ofh", seg, env)
+    assert_list(out, { "§", "#", "※" }, "nova_phrases works for symbols when nova_english missing")
+
+    package.preload["nova_english"] = orig_preload_en
+    package.loaded["nova_english"] = orig_loaded_en
+    package.loaded["nova_phrases"] = orig_loaded_ph
+end
 
 os.execute(string.format('rm -rf "%s"', tmp_root))
 print("PASS all phrase plugin tests")

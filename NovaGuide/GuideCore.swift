@@ -117,7 +117,7 @@ struct GuideContext: Codable {
   struct Aux: Codable {
     var id: String
     var name: String
-    /// 辅助码插件的 aux.tsv。
+    /// 辅助码插件的 codes.tsv。
     var table: String?
   }
 
@@ -191,7 +191,7 @@ struct GuideKeys {
   }
 }
 
-/// 辅助码：字 → 码。查当前辅助码插件的 aux.tsv（每行「字\t码,码」），查不到用 guide.json 里的自然码。
+/// 辅助码：字 → 码。查当前辅助码插件的 codes.tsv（每行「字\t码,码」），查不到用 guide.json 里的自然码。
 struct GuideAux {
   let name: String
   let codes: [String: String]
@@ -201,7 +201,7 @@ struct GuideAux {
     self.codes = codes
   }
 
-  /// 只读要用到的字，aux.tsv 有几万行。
+  /// 只读要用到的字，codes.tsv 有几万行。
   init(name: String, tsv: String, wanted: Set<String>) {
     var codes = [String: String]()
     for line in tsv.split(whereSeparator: \.isNewline) {

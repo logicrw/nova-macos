@@ -706,7 +706,7 @@ enum GuideMain {
       let kv = pair.split(separator: "=").map(String.init)
       if kv.count == 2 { hotkeys[kv[0]] = kv[1] }
     }
-    let auxTable = plugins.appendingPathComponent("aux-zrm/aux.tsv").path
+    let auxTable = plugins.appendingPathComponent("aux-zrm/codes.tsv").path
     return GuideContext(mode: args.values["--mode"], since: args.values["--since"], appVersion: args.values["--app-version"],
                         layout: args.values["--layout"] ?? "zrm", layoutChosen: !args.flags.contains("--first-run"),
                         layouts: layouts,

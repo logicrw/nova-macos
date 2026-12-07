@@ -69,7 +69,7 @@ enum NovaGuideLauncher {
     }
     var aux: [String: Any] = ["id": NovaAux.scheme, "name": NovaAux.name]
     if let plugin = store.plugin(NovaAux.scheme, type: "aux") {
-      aux["table"] = plugin.url.appendingPathComponent("aux.tsv").path
+      aux["table"] = plugin.url.appendingPathComponent("codes.tsv").path
     }
     var out: [String: Any] = [
       "mode": mode,

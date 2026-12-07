@@ -75,16 +75,18 @@ final class NovaPluginStore: ObservableObject {
   }
 
   /// 打开或关掉一个插件。正在用的关不掉，返回 false。
-  /// model 插件单选互斥：打开一个 model 插件时先关掉其他已打开的 model 插件。
+  /// model 插件按 role（primary / reranker）各自单选互斥：可同时启用 1 个主模型 + 1 个重排模型。
   @discardableResult
   func setEnabled(_ plugin: NovaPlugin, _ on: Bool) -> Bool {
     if !on && inUse(plugin) { return false }
     if plugin.type == "model" && on {
-      for other in plugins where other.type == "model" && other.id != plugin.id && isEnabled(other) {
+      for other in plugins
+        where other.type == "model" && other.modelRole == plugin.modelRole && other.id != plugin.id && isEnabled(other) {
         switches.set(other.id, false)
       }
     }
     switches.set(plugin.id, on)
+    defaults.set(generation + 1, forKey: Self.generationKey)
     objectWillChange.send()
     NotificationCenter.default.post(name: Self.didChange, object: nil)
     if ["dict", "hook", "keymap", "phrase", "algebra", "model"].contains(plugin.type) {
