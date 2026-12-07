@@ -43,7 +43,9 @@ struct PluginCenterConfig {
         imports.append(URL(fileURLWithPath: args[i + 1]))
         i += 2
       default:
-        if !arg.hasPrefix("-"), arg.lowercased().hasSuffix(".novaplugin") || arg.lowercased().hasSuffix(".zip") {
+        if !arg.hasPrefix("-"),
+           arg.lowercased().hasSuffix(".novaplugin") || arg.lowercased().hasSuffix(".zip")
+           || NovaDictImporter.isRawDictFile(URL(fileURLWithPath: arg)) {
           imports.append(URL(fileURLWithPath: arg))
         }
         i += 1
@@ -242,7 +244,8 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
   func setEnabled(_ plugin: NovaPlugin, _ on: Bool) -> Bool {
     if !on && inUse(plugin) { return false }
     if plugin.type == "model" && on {
-      for other in installedPlugins where other.type == "model" && other.id != plugin.id && isEnabled(other) {
+      for other in installedPlugins
+        where other.type == "model" && other.modelRole == plugin.modelRole && other.id != plugin.id && isEnabled(other) {
         switches.set(other.id, false)
       }
     }
@@ -327,7 +330,7 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
   func enqueueImports(_ urls: [URL]) {
     let valid = urls.filter {
       let ext = $0.pathExtension.lowercased()
-      return ext == "novaplugin" || ext == "zip" || $0.hasDirectoryPath
+      return ext == "novaplugin" || ext == "zip" || $0.hasDirectoryPath || NovaDictImporter.isRawDictFile($0)
     }
     guard !valid.isEmpty else { return }
     pendingLocalImports.append(contentsOf: valid)
@@ -375,14 +378,24 @@ final class PluginCenterStore: ObservableObject, @unchecked Sendable {
     workQueue.async { [weak self] in
       guard let self else { return }
       let syllables = self.loadSyllables()
-      let stageResult = Result {
-        try NovaPlugins.stageImport(
-          from: sourceURL,
+      var convertedTempRoot: URL?
+      let stageResult = Result { () -> NovaPlugins.StagedImport in
+        var effectiveSource = sourceURL
+        if NovaDictImporter.isRawDictFile(sourceURL) {
+          let conv = try NovaDictImporter.convertToPluginFolder(from: sourceURL, syllables: syllables)
+          convertedTempRoot = conv.tempRoot
+          effectiveSource = conv.pluginDir
+        }
+        return try NovaPlugins.stageImport(
+          from: effectiveSource,
           builtins: builtins,
           syllables: syllables,
           base: self.loadBaseChars,
           novaVersion: version
         )
+      }
+      if let convertedTempRoot {
+        try? FileManager.default.removeItem(at: convertedTempRoot)
       }
       if let cleanupDir {
         try? FileManager.default.removeItem(at: cleanupDir)

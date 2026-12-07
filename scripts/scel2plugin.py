@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将搜狗细胞词库（.scel）或 Rime 文本词库（.dict.yaml / .tsv）转成 Nova 词库插件（type: dict，.novaplugin）。
+"""将 .scel 细胞词库或 Rime 文本词库（.dict.yaml / .tsv / .txt）转成 Nova 词库插件（type: dict，.novaplugin）。
 
 只用 Python 3 标准库，生成后双击 .novaplugin 或在 Nova 设置 → 插件里「导入插件…」即可生效。
 
@@ -52,9 +52,9 @@ def normalize_syllable(s):
 
 
 def parse_scel(data):
-    """解析搜狗 .scel 二进制文件，返回 (meta_dict, [(word, pinyin_str, weight), ...])。"""
+    """解析 .scel 细胞词库二进制文件，返回 (meta_dict, [(word, pinyin_str, weight), ...])。"""
     if len(data) < WORD_TABLE_OFFSET or data[:8] not in SCEL_MAGICS:
-        raise ValueError("不是有效的搜狗 .scel 词库文件")
+        raise ValueError("不是有效的 .scel 细胞词库文件")
 
     meta = {
         "name": decode_utf16_z(data[0x130:0x338]),
@@ -151,8 +151,11 @@ def load_valid_syllables(quanpin_path):
 
 
 def slugify(name):
-    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_")
-    return slug[:64] if slug else "custom-dict"
+    raw = name[5:] if name.startswith("dict-") else name
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-_")
+    if not slug:
+        return "dict-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return ("dict-" + slug)[:64]
 
 
 def yaml_quote(s):
@@ -161,7 +164,7 @@ def yaml_quote(s):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="将搜狗 .scel 或文本词库转成 Nova 词库插件（.novaplugin）")
+    ap = argparse.ArgumentParser(description="将 .scel 细胞词库或文本词库转成 Nova 词库插件（.novaplugin）")
     ap.add_argument("input", type=Path, help="输入文件（.scel / .dict.yaml / .tsv / .txt）")
     ap.add_argument("-o", "--output", type=Path, help="输出 .novaplugin 路径（默认同名 .novaplugin）")
     ap.add_argument("--dir", type=Path, help="输出为插件文件夹而不是 .novaplugin 压缩包")

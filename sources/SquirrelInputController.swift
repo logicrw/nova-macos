@@ -5,6 +5,7 @@
 //  Created by Leo Liu on 5/7/24.
 //
 
+import Carbon
 import InputMethodKit
 
 final class SquirrelInputController: IMKInputController {
@@ -36,6 +37,42 @@ final class SquirrelInputController: IMKInputController {
   private var leftShiftUsed = false
   // 大写锁定开着时单按 Shift 关大写、切中文（设置里打开，NovaCapsShift.swift）。
   private var capsShiftTap = CapsShiftTap()
+  // 光标前真实上文同步状态：仅在非组字态的首键起手时按需向宿主查询一次，敲键途中零 IPC 开销。
+  private var needsSurroundingSync = true
+  private var hadExternalEdit = false
+  private var compositionStartLocation: Int = NSNotFound
+  private var expectedCursorLocation: Int = NSNotFound
+
+  // 可开关的宿主端每键计时日志：仅当 ~/Library/NovaSquirrel/nova_lm/perf.on 存在时启用（每 2 秒检查一次，关闭时零开销）。
+  private static var perfCheckTime: Double = 0
+  private static var perfEnabled: Bool = false
+  private static var perfLastKeyTime: Double = 0
+  private static let perfDir: String = {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return home + "/Library/NovaSquirrel/nova_lm"
+  }()
+  private static func isPerfLogEnabled(now: Double) -> Bool {
+    if now - perfCheckTime >= 2.0 {
+      perfCheckTime = now
+      perfEnabled = access(perfDir + "/perf.on", F_OK) == 0
+    }
+    return perfEnabled
+  }
+  private static func appendPerfLog(app: String, gapMs: Double, surrMs: Double, rimeMs: Double,
+                                    uiMs: Double, totalMs: Double, inputLen: Int, handled: Bool) {
+    let path = perfDir + "/perf.log"
+    var st = stat()
+    if stat(path, &st) == 0 && st.st_size > (2 << 20) {
+      rename(path, path + ".1")
+    }
+    let line = String(format: "%.3f\t%@\t%.1f\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%d\n",
+                      Date().timeIntervalSince1970, app.isEmpty ? "-" : app,
+                      gapMs, surrMs, rimeMs, uiMs, totalMs, inputLen, handled ? 1 : 0)
+    if let fh = fopen(path, "a") {
+      fputs(line, fh)
+      fclose(fh)
+    }
+  }
 
   // 系统锁屏或认证密码窗：未启用 ABC 键盘时不能吞掉密码输入（nova-macos#43）。
   // 不检查 IsSecureEventInputEnabled()，避免误伤终端的 Secure Keyboard Entry。
@@ -51,6 +88,10 @@ final class SquirrelInputController: IMKInputController {
     capsShiftTap.reset()
     clearChord()
     clearIdleTimer()
+    needsSurroundingSync = true
+    hadExternalEdit = false
+    compositionStartLocation = NSNotFound
+    expectedCursorLocation = NSNotFound
     if session != 0 && rimeAPI.find_session(session) {
       rimeAPI.clear_composition(session)
     }
@@ -86,6 +127,7 @@ final class SquirrelInputController: IMKInputController {
     if let app = client?.bundleIdentifier(), currentApp != app {
       currentApp = app
       resetLMContext()
+      rimeAPI.set_property(session, "nova_lm_app", app)
       updateAppOptions()
       updateInlineMode()
     }
@@ -175,8 +217,34 @@ final class SquirrelInputController: IMKInputController {
       if leftShiftTime != nil {
         leftShiftUsed = true
       }
+      // 即时造短语快捷键：仅在有未上屏候选时拦截，把当前首选词交给极简小窗填编码并立即生效。
+      if NovaOptions.addPhraseHotkey.matches(keyCode: event.keyCode, modifiers: modifiers),
+         (rimeAPI.get_input(session)?.pointee ?? 0) != 0 {
+        var ctx = RimeContext_stdbool.rimeStructInit()
+        var topText = ""
+        if rimeAPI.get_context(session, &ctx) {
+          if ctx.menu.num_candidates > 0, let cstr = ctx.menu.candidates[0].text {
+            topText = String(cString: cstr)
+          }
+          _ = rimeAPI.free_context(&ctx)
+        }
+        if !topText.isEmpty {
+          handled = true
+          NovaQuickAddPhrase.present(initialText: topText) { [weak self] savedText in
+            guard let self, self.session != 0 else { return }
+            self.rimeAPI.set_property(self.session, "nova_phrases_reload", "1")
+            self.rimeAPI.clear_composition(self.session)
+            self.commit(string: savedText)
+            self.rimeUpdate()
+          }
+          break
+        }
+      }
       // ignore Command+X hotkeys.
       if modifiers.contains(.command) {
+        needsSurroundingSync = true
+        hadExternalEdit = true
+        expectedCursorLocation = NSNotFound
         break
       }
 
@@ -195,9 +263,40 @@ final class SquirrelInputController: IMKInputController {
                                                            shift: modifiers.contains(.shift),
                                                            caps: modifiers.contains(.capsLock))
         if rimeKeycode != 0 {
+          let tStart = CFAbsoluteTimeGetCurrent()
+          let perfOn = Self.isPerfLogEnabled(now: tStart)
+          let gapMs = (perfOn && Self.perfLastKeyTime > 0) ? (tStart - Self.perfLastKeyTime) * 1000.0 : -1.0
+          let wasComposing = (rimeAPI.get_input(session)?.pointee ?? 0) != 0
+          if !wasComposing && char.isASCII && char.isLetter &&
+             modifiers.isDisjoint(with: [.control, .option, .command]) &&
+             !rimeAPI.get_option(session, "ascii_mode") {
+            syncSurroundingContextBeforeFirstKey()
+          }
+          let tAfterSurr = perfOn ? CFAbsoluteTimeGetCurrent() : 0
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
           handled = processKey(rimeKeycode, modifiers: rimeModifiers)
+          let tAfterRime = perfOn ? CFAbsoluteTimeGetCurrent() : 0
+          if !wasComposing && !handled {
+            needsSurroundingSync = true
+            hadExternalEdit = true
+            expectedCursorLocation = NSNotFound
+          }
           rimeUpdate()
+          if perfOn {
+            let tEnd = CFAbsoluteTimeGetCurrent()
+            Self.perfLastKeyTime = tEnd
+            let inLen = rimeAPI.get_input(session).map { Int(strlen($0)) } ?? 0
+            Self.appendPerfLog(
+              app: currentApp,
+              gapMs: gapMs,
+              surrMs: (tAfterSurr - tStart) * 1000.0,
+              rimeMs: (tAfterRime - tAfterSurr) * 1000.0,
+              uiMs: (tEnd - tAfterRime) * 1000.0,
+              totalMs: (tEnd - tStart) * 1000.0,
+              inputLen: inLen,
+              handled: handled
+            )
+          }
         }
       }
 
@@ -377,6 +476,10 @@ final class SquirrelInputController: IMKInputController {
 
   // 焦点切换、离开或强制结束输入时清空 nova_lm 的跨上屏上下文，避免旧语境串到下一次输入。
   private func resetLMContext() {
+    needsSurroundingSync = true
+    hadExternalEdit = false
+    compositionStartLocation = NSNotFound
+    expectedCursorLocation = NSNotFound
     guard session != 0 else { return }
     rimeAPI.set_property(session, "nova_lm_reset", "1")
   }
@@ -566,6 +669,10 @@ private extension SquirrelInputController {
     currentApp = app
     session = rimeAPI.create_session()
     schemaId = ""
+    needsSurroundingSync = true
+    hadExternalEdit = false
+    compositionStartLocation = NSNotFound
+    expectedCursorLocation = NSNotFound
 
     if session != 0 {
       updateAppOptions()
@@ -768,9 +875,55 @@ private extension SquirrelInputController {
     }
   }
 
+  func syncSurroundingContextBeforeFirstKey() {
+    let forceSync = needsSurroundingSync
+    let externalEdited = hadExternalEdit
+    needsSurroundingSync = false
+    hadExternalEdit = false
+    guard !IsSecureEventInputEnabled(), let client = self.client else {
+      compositionStartLocation = NSNotFound
+      expectedCursorLocation = NSNotFound
+      return
+    }
+    let sel = NovaSafeSelectedRange(client)
+    guard sel.location != NSNotFound && sel.location >= 0 else {
+      compositionStartLocation = NSNotFound
+      expectedCursorLocation = NSNotFound
+      return
+    }
+    let cursorMoved = (expectedCursorLocation != NSNotFound && sel.location != expectedCursorLocation)
+    compositionStartLocation = sel.location
+    expectedCursorLocation = sel.location
+    guard forceSync || cursorMoved else {
+      return
+    }
+    if sel.location == 0 {
+      if externalEdited || (cursorMoved && NovaClientHasTextAtStart(client)) {
+        rimeAPI.set_property(session, "nova_lm_surrounding", "-")
+      }
+      return
+    }
+    let maxUTF16 = 500
+    let len = min(sel.location, maxUTF16)
+    let start = sel.location - len
+    guard let prefix = NovaSafeStringInRange(client, UInt(start), UInt(len)) else { return }
+    if prefix.isEmpty {
+      rimeAPI.set_property(session, "nova_lm_surrounding", "-")
+    } else {
+      let payload = start > 0 ? "\u{001E}" + prefix : prefix
+      rimeAPI.set_property(session, "nova_lm_surrounding", payload)
+    }
+  }
+
   func commit(string: String) {
     guard let client = client else { return }
     // print("[DEBUG] commitString: \(string)")
+    if compositionStartLocation != NSNotFound {
+      compositionStartLocation += string.utf16.count
+      expectedCursorLocation = compositionStartLocation
+    } else {
+      expectedCursorLocation = NSNotFound
+    }
     client.insertText(string, replacementRange: .empty)
     preedit = ""
     hidePalettes()

@@ -157,7 +157,7 @@ final class PluginsDropContainerView: NSView {
     ]) as? [URL] else { return [] }
     return urls.filter { url in
       let ext = url.pathExtension.lowercased()
-      return ext == "novaplugin" || ext == "zip" || url.hasDirectoryPath
+      return ext == "novaplugin" || ext == "zip" || url.hasDirectoryPath || NovaDictImporter.isRawDictFile(url)
     }
   }
 

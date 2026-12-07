@@ -45,7 +45,7 @@ final class PluginsCenterViewController: NSViewController,
   private let refreshSpinner = NSProgressIndicator()
   private let refreshButton = NSButton(title: "刷新市场", target: nil, action: nil)
   private let sourceButton = NSButton(title: "源设置…", target: nil, action: nil)
-  private let importButton = NSButton(title: "导入本地包…", target: nil, action: nil)
+  private let importButton = NSButton(title: "导入插件/词库…", target: nil, action: nil)
 
   // Split View
   private let splitView = NSSplitView()
@@ -1143,12 +1143,20 @@ final class PluginsCenterViewController: NSViewController,
 
   func chooseLocalPackages() {
     let panel = NSOpenPanel()
-    panel.title = "导入本地插件包"
-    panel.message = "选择 .novaplugin 插件包或已解压的插件文件夹。"
+    panel.title = "导入本地插件包或词库"
+    panel.message = "选择 Nova 插件包（.novaplugin）、插件文件夹，或直接导入搜狗细胞词库（.scel）、Rime 词库（.dict.yaml）与文本词库（.tsv / .txt）。"
     panel.canChooseFiles = true
     panel.canChooseDirectories = true
     panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = [UTType(filenameExtension: "novaplugin"), .zip, .folder].compactMap { $0 }
+    panel.allowedContentTypes = [
+      UTType(filenameExtension: "novaplugin"),
+      .zip,
+      .folder,
+      UTType(filenameExtension: "scel"),
+      UTType(filenameExtension: "yaml"),
+      UTType(filenameExtension: "tsv"),
+      .plainText,
+    ].compactMap { $0 }
     NSApp.activate(ignoringOtherApps: true)
     guard panel.runModal() == .OK else { return }
     store.activeTab = .installed
