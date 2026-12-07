@@ -39,7 +39,7 @@ sudo -v
 
 # 方案、词库、Lua、GPT-2 模型都在 app 的 SharedSupport 里（scripts/build-nova.sh 放进去），
 # 用户目录只放用户自己的东西，不往里复制。用户目录里有同名文件时它优先，会盖住 app 带的新版本。
-for f in nova.schema.yaml default.yaml nova_lexicon.txt nova_quanpin.txt nova_rare.txt lua nova_lm/gpt2.gguf; do
+for f in nova.schema.yaml default.yaml nova_lexicon.txt nova_quanpin.txt nova_rare.txt nova_word_readings.txt lua nova_lm/gpt2.gguf; do
   if [ -e "$USERDIR/$f" ]; then echo "注意：用户目录里有 $f，它会盖住 app 自带的版本。"; fi
 done
 

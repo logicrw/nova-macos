@@ -35,6 +35,8 @@ constexpr double kRowPadding = 6;
 constexpr double kShareRow = 13;
 constexpr double kAltSpacing = 3;
 constexpr double kMaxAlts = 6;
+constexpr double kBadgeGap = 2;
+constexpr const char* kRefinedBadge = "\xE2\x9C\xA6";  // ✦
 
 struct Rect {
   double x, y, w, h;
@@ -89,6 +91,9 @@ struct Column {
   const NovaUIBlock* block;
   std::string chip, share;
   bool has_share;
+  bool refined;
+  double chip_text_width;
+  double badge_width;
   double chip_width;
   std::vector<AltCell> cells;
   int first_label;
@@ -249,7 +254,11 @@ class Layout {
     column.index = index;
     column.block = &block;
     column.chip = block.word.text ? block.word.text : "";
-    column.chip_width = std::ceil(Width(column.chip, NOVA_FONT_BODY)) + s_.chip_padding * 2;
+    column.refined = block.refined != 0;
+    column.chip_text_width = std::ceil(Width(column.chip, NOVA_FONT_BODY));
+    column.badge_width = column.refined ? std::ceil(Width(kRefinedBadge, NOVA_FONT_LABEL)) : 0;
+    column.chip_width = column.chip_text_width + s_.chip_padding * 2 +
+                        (column.refined ? kBadgeGap + column.badge_width : 0);
     if (shows) {
       for (int i = 0; i < block.alt_count; i++) column.cells.push_back(MakeAlt(block.alts[i], first_label + i));
     }
@@ -316,8 +325,13 @@ class Layout {
     // 焦点块换底色，不用描边。
     AddBox(boxes_, rect, s_.chip_radius, column.block->focused ? NOVA_COLOR_FOCUS : nova_ui_block_color(column.block));
     AddHit(rect, NOVA_ACTION_FOCUS, column.index);
-    AddRun(column.chip, NOVA_FONT_BODY, column.block->focused ? NOVA_COLOR_BLACK : NOVA_COLOR_CHIP_TEXT,
+    const NovaUIColor chip_text_color = column.block->focused ? NOVA_COLOR_BLACK : NOVA_COLOR_CHIP_TEXT;
+    AddRun(column.chip, NOVA_FONT_BODY, chip_text_color,
            x + s_.chip_padding, Baseline(rect, NOVA_FONT_BODY));
+    if (column.refined) {
+      AddRun(kRefinedBadge, NOVA_FONT_LABEL, chip_text_color,
+             x + s_.chip_padding + column.chip_text_width + kBadgeGap, Baseline(rect, NOVA_FONT_LABEL));
+    }
     if (column.has_share) {
       const Rect row = tier.R(x, s_.ChipHeight(), column.chip_width, s_.ShareHeight());
       AddRun(column.share, NOVA_FONT_SHARE, NOVA_COLOR_SHARE,

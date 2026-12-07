@@ -74,6 +74,10 @@ static std::vector<Case> goldens(const MixedTokenizer &tok, const std::string &p
 static void history_tests(const MixedTokenizer &tok) {
   check(h::normalize_history(U" \t\n\u3000这个  CUDA\tkernel\n 的\r\n L2\u3000cache ") ==
         U"这个 CUDA kernel 的 L2 cache ", "normalize mixed history");
+  check(h::normalize_history(U"前文\ufffc图片\x07控制\u200b零宽\ufeff词") ==
+        U"前文 图片 控制零宽词", "sanitize surrounding attachments, controls, and zero-width marks");
+  check(h::context_tokens(tok, U"onstexpr CUDA kernel 的性能", 180, 128, true) ==
+        tok.encode("CUDA kernel 的性能"), "180-char surrounding window skips split leading ASCII identifier");
   check(h::normalize_history(U"git ") + U"rebase" == U"git rebase", "retain commit separator");
   check(h::normalize_history(U" \t这个 CUDA\nkernel \u3000L2", false) == U"这个CUDAkernelL2", "legacy strips whitespace");
   check(h::normalize_history(U" \t\r\n\u3000").empty(), "all whitespace history");

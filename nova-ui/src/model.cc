@@ -119,6 +119,7 @@ NovaUITree* nova_ui_tree_parse(const char* tree_text) {
     b.corrected = nova::Contains(flags, 'c');
     b.uncertain = nova::Contains(flags, 'u');
     b.overview = nova::Contains(flags, 'o');
+    b.refined = nova::Contains(flags, 'r');
     nova::FillChoice(fields.size() > 4 ? fields[4] : "", &store.word, &b.word);
     for (size_t i = 5; i < fields.size(); i++) {
       store.alt_texts.emplace_back();

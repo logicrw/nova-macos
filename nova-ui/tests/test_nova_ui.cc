@@ -730,12 +730,39 @@ static void TestThemeFiles() {
   fs::remove_all(root);
 }
 
+static void TestRefinedBadge() {
+  // 未改写块不带 r 标记、不画 ✦；被 Stage-2 实际改写的块带 r 标记、在词块内画克制 ✦ 且宽度增加 2 + 6 = 8。
+  std::string plain = Line("0", 0, 4, "yhpk", "杨平");
+  std::string refined = Line("0r", 0, 4, "yhpk", "杨苹");
+  NovaUITree* tp = nova_ui_tree_parse(plain.c_str());
+  NovaUITree* tr = nova_ui_tree_parse(refined.c_str());
+  int np = 0, nr = 0;
+  const NovaUIBlock* bp = nova_ui_tree_blocks(tp, &np);
+  const NovaUIBlock* br = nova_ui_tree_blocks(tr, &nr);
+  CHECK(np == 1 && !bp[0].refined);
+  CHECK(nr == 1 && br[0].refined);
+  Laid lp(ContentFromTree(tp), 15, false, false, 400, false);
+  Laid lr(ContentFromTree(tr), 15, false, false, 400, false);
+  CHECK(lp.Run("\xE2\x9C\xA6") == nullptr);
+  const NovaUIRun* star = lr.Run("\xE2\x9C\xA6");
+  CHECK(star != nullptr);
+  if (star) {
+    CHECK(star->font == NOVA_FONT_LABEL);
+    CHECK(star->color == NOVA_COLOR_CHIP_TEXT);
+  }
+  CHECK(lp.v->box_count == 1 && lr.v->box_count == 1);
+  CHECK_NEAR(lr.v->boxes[0].rect.width - lp.v->boxes[0].rect.width, 8.0);  // kBadgeGap(2) + FakeMeasure("✦", LABEL=6)
+  nova_ui_tree_free(tp);
+  nova_ui_tree_free(tr);
+}
+
 int main() {
   TestParse();
   TestPalette();
   TestAssemble();
   TestLayoutStatusAndEmpty();
   TestLayoutTree();
+  TestRefinedBadge();
   TestLayoutOverviewAndPage();
   TestLayoutLetters();
   TestLayoutList();

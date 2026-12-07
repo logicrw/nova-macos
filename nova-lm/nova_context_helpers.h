@@ -33,11 +33,14 @@ inline bool horizontal(char32_t c) { return c == U' ' || c == U'\t' || c == U'\u
 inline bool whitespace(char32_t c) { return horizontal(c) || c == U'\r' || c == U'\n'; }
 
 // Keep a trailing separator: commits can arrive separately as "git ", "rebase".
+// Also sanitize editor object-replacement (U+FFFC), C0 controls, and zero-width marks from surrounding text.
 inline std::u32string normalize_history(const std::u32string &s, bool mixed = true) {
   std::u32string out;
   for (char32_t c : s) {
-    if (whitespace(c)) {
+    if (whitespace(c) || c == U'\ufffc' || c < 0x20) {
       if (mixed && !out.empty() && out.back() != U' ') out += U' ';
+    } else if (c == U'\u200b' || c == U'\u200c' || c == U'\u200d' || c == U'\ufeff') {
+      continue;
     } else out += c;
   }
   return out;

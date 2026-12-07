@@ -1,0 +1,54 @@
+diff --git a/src/lib/lua.cc b/src/lib/lua.cc
+index 06970e9..4e7a11b 100644
+--- a/src/lib/lua.cc
++++ b/src/lib/lua.cc
+@@ -1,5 +1,13 @@
+ #include "lua.h"
+ #include "lua_templates.h"
++#include <chrono>
++
++static int nova_steady_ms(lua_State *L) {
++  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++      std::chrono::steady_clock::now().time_since_epoch()).count();
++  lua_pushinteger(L, static_cast<lua_Integer>(ms));
++  return 1;
++}
+ 
+ namespace LuaImpl {
+   int wrap_common(lua_State *L, int (*cfunc)(lua_State *)) {
+@@ -224,6 +232,13 @@ Lua::Lua() {
+ 
+     lua_pushcfunction(L_, &LuaImpl::pmain);
+     lua_call(L_, 0, 0);
++    lua_pushcfunction(L_, &nova_steady_ms);
++    lua_setglobal(L_, "nova_steady_ms");
++#if LUA_VERSION_NUM >= 504
++    // Generational GC keeps large permanent tables (lexicon/dicts) in old-gen so
++    // per-keystroke minor collections stay sub-millisecond while reclaiming userdata.
++    lua_gc(L_, LUA_GCGEN, 20, 100);
++#endif
+   }
+ }
+ 
+diff --git a/src/lua_gears.cc b/src/lua_gears.cc
+index b8a1592..f38aa0d 100644
+--- a/src/lua_gears.cc
++++ b/src/lua_gears.cc
+@@ -25,13 +25,10 @@ bool LuaTranslation::Next() {
+ }
+ 
+ LuaTranslation::~LuaTranslation() {
+-  static std::atomic<unsigned int> counter {0};
+-  int c = counter.fetch_add(1, std::memory_order_relaxed);
+-  if (c % 256 == 0) {
+-    lua_->gc();
+-  } else {
+-    lua_->gc_step(32);
+-  }
++  // Bounded GC step instead of periodic stop-the-world full LUA_GCCOLLECT:
++  // with Lua 5.4 generational GC enabled in Lua::Lua(), minor steps reclaim
++  // dead Rime userdata promptly without scanning permanent lexicon tables.
++  lua_->gc_step(16);
+ }
+ 
+ static std::vector<std::string> split_string(const std::string& str, const std::string& delimiter) {

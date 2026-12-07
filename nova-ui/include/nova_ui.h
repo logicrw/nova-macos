@@ -89,6 +89,8 @@ typedef struct {
   int current;
   /* 原样的标记字段，只给界面日志用。 */
   const char* flags;
+  /* Stage-2 停顿重排实际改写了该词块（相对 Stage-1 首选）：显示克制星标 ✦。 */
+  int refined;
 } NovaUIBlock;
 
 typedef struct {
