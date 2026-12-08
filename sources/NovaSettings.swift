@@ -11,6 +11,7 @@
 //
 
 import AppKit
+import UniformTypeIdentifiers
 
 enum NovaOptions {
   static let changed = Notification.Name("NovaOptionsChanged")
@@ -603,7 +604,7 @@ private final class NovaAdvancedPane: NovaSettingsPane {
       self?.hotkeyRecorder.updateTitle()
     }
     stack.addFullWidth(group("自定义", [
-      NovaUI.wrapping("打字未上屏时按下方快捷键，可一键把当前首选词存为自定义短语（弹窗填编码，回车即生效）。也可点「自定义短语…」管理已有短语。",
+      NovaUI.wrapping("打字未上屏时按下方快捷键，可一键把当前首选词存为自定义短语；也可点「导入短语文件…」批量导入，或点「自定义短语…」管理。",
                       width: textWidth),
       NovaUI.hstack([
         NovaUI.label("即时造短语快捷键："),
@@ -613,6 +614,9 @@ private final class NovaAdvancedPane: NovaSettingsPane {
       ]),
       NovaUI.hstack([
         NovaUI.button("自定义短语…") { [weak self] _ in self?.openPhrasesEditor() },
+        NovaUI.button("导入短语文件…") { [weak self] _ in self?.importPhrasesFile() }
+      ]),
+      NovaUI.hstack([
         NovaUI.button("打开设置文件夹") { _ in NSWorkspace.shared.open(SquirrelApp.userDir) },
         NovaUI.button("重新加载设置") { _ in NSApp.squirrelAppDelegate.deploy() },
         NovaUI.button("打开日志") { _ in NSWorkspace.shared.open(SquirrelApp.logDir) }
@@ -642,9 +646,26 @@ private final class NovaAdvancedPane: NovaSettingsPane {
     let url = SquirrelApp.userDir.appendingPathComponent("nova_phrases.txt")
     let editor = NovaPhrasesEditor(fileURL: url)
     if let savedCount = editor.runModal(parent: view.window) {
+      phraseMessage.textColor = .secondaryLabelColor
       phraseMessage.stringValue = "已保存 \(savedCount) 条自定义短语（2 秒内自动生效，无需重新加载）。"
       phraseMessage.isHidden = false
+      refit()
     }
+  }
+
+  private func importPhrasesFile() {
+    guard let src = NovaPhraseFileImporter.chooseFile(parent: view.window) else { return }
+    let target = SquirrelApp.userDir.appendingPathComponent("nova_phrases.txt")
+    do {
+      let res = try NovaPhraseFileImporter.importFile(src, into: target)
+      phraseMessage.textColor = .secondaryLabelColor
+      phraseMessage.stringValue = "已导入 \(res.added) 条短语（跳过 \(res.skipped) 条重复或无效），现有共 \(res.total) 条（2 秒内自动生效，无需重新加载）。"
+    } catch {
+      phraseMessage.textColor = .systemRed
+      phraseMessage.stringValue = "导入失败：\(error.localizedDescription)"
+    }
+    phraseMessage.isHidden = false
+    refit()
   }
 
   private func group(_ title: String, _ views: [NSView]) -> NSBox {
@@ -757,6 +778,171 @@ private final class NovaAboutPane: NovaSettingsPane {
 
 // MARK: - 自定义短语编辑器（读写用户目录 nova_phrases.txt）
 
+private enum NovaPhraseFileImporter {
+  static let maxFileBytes = 10 * 1024 * 1024
+
+  enum ImportError: LocalizedError {
+    case tooLarge
+    case unreadableEncoding
+    case emptyValidEntries
+
+    var errorDescription: String? {
+      switch self {
+      case .tooLarge: return "短语文件不能超过 10 MB。"
+      case .unreadableEncoding: return "无法识别文件编码（支持 UTF-8 / UTF-16 / GB18030）。"
+      case .emptyValidEntries: return "未解析出有效短语（支持「短语<Tab>编码」「编码<Tab>短语」「编码=短语」）。"
+      }
+    }
+  }
+
+  static func isASCIILetters(_ s: String) -> Bool {
+    !s.isEmpty && s.unicodeScalars.allSatisfy { $0.value >= 97 && $0.value <= 122 }
+  }
+
+  static func isASCIIDigits(_ s: String) -> Bool {
+    !s.isEmpty && s.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+  }
+
+  static func sanitizeText(_ s: String) -> String {
+    s.replacingOccurrences(of: "\t", with: " ")
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func decodeText(from url: URL) throws -> String {
+    let vals = try url.resourceValues(forKeys: [.fileSizeKey])
+    if let size = vals.fileSize, size > maxFileBytes {
+      throw ImportError.tooLarge
+    }
+    let data = try Data(contentsOf: url)
+    if data.count > maxFileBytes {
+      throw ImportError.tooLarge
+    }
+    var decoded: String?
+    if data.starts(with: [0xFF, 0xFE]) {
+      decoded = String(data: data, encoding: .utf16LittleEndian)
+    } else if data.starts(with: [0xFE, 0xFF]) {
+      decoded = String(data: data, encoding: .utf16BigEndian)
+    } else if let u8 = String(data: data, encoding: .utf8) {
+      decoded = u8
+    } else {
+      let gb = CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+      )
+      decoded = String(data: data, encoding: String.Encoding(rawValue: gb))
+    }
+    guard var text = decoded else {
+      throw ImportError.unreadableEncoding
+    }
+    if text.hasPrefix("\u{FEFF}") {
+      text.removeFirst()
+    }
+    return text
+  }
+
+  static func parseLines(_ raw: String) -> (entries: [NovaPhrasesEditor.Entry], skipped: Int) {
+    var out: [NovaPhrasesEditor.Entry] = []
+    var skipped = 0
+    for rawLine in raw.components(separatedBy: .newlines) {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+        continue
+      }
+      if rawLine.contains("\t") {
+        let cols = rawLine.split(separator: "\t", omittingEmptySubsequences: false)
+        if cols.count >= 2 {
+          let c0 = String(cols[0])
+          let c1 = String(cols[1])
+          let c1Code = c1.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let c0Text = sanitizeText(c0)
+          if isASCIILetters(c1Code) && !c0Text.isEmpty {
+            out.append(.init(code: c1Code, text: c0Text))
+            continue
+          }
+          let c0Code = c0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let c1Text = sanitizeText(c1)
+          if isASCIILetters(c0Code) && !c1Text.isEmpty {
+            out.append(.init(code: c0Code, text: c1Text))
+            continue
+          }
+        }
+        skipped += 1
+        continue
+      }
+      if let eq = trimmed.firstIndex(of: "=") {
+        let lhs = trimmed[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = sanitizeText(String(trimmed[trimmed.index(after: eq)...]))
+        let codeRaw: String
+        if let comma = lhs.firstIndex(of: ",") {
+          let idxPart = String(lhs[lhs.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if isASCIIDigits(idxPart) {
+            codeRaw = String(lhs[..<comma]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          } else {
+            codeRaw = ""
+          }
+        } else {
+          codeRaw = String(lhs).lowercased()
+        }
+        if isASCIILetters(codeRaw) && !rhs.isEmpty {
+          out.append(.init(code: codeRaw, text: rhs))
+          continue
+        }
+      }
+      skipped += 1
+    }
+    return (out, skipped)
+  }
+
+  static func merge(_ incoming: [NovaPhrasesEditor.Entry], into target: inout [NovaPhrasesEditor.Entry]) -> (added: Int, duplicates: Int) {
+    struct Key: Hashable {
+      let code: String
+      let text: String
+    }
+    var seen = Set(target.map { Key(code: $0.code, text: $0.text) })
+    var added = 0
+    var duplicates = 0
+    for entry in incoming {
+      let key = Key(code: entry.code, text: entry.text)
+      if seen.insert(key).inserted {
+        target.append(entry)
+        added += 1
+      } else {
+        duplicates += 1
+      }
+    }
+    return (added, duplicates)
+  }
+
+  static func chooseFile(parent: NSWindow?) -> URL? {
+    _ = parent
+    let panel = NSOpenPanel()
+    panel.title = "选择自定义短语文件"
+    panel.prompt = "导入"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    var types: [UTType] = [.plainText, .tabSeparatedText]
+    if let iniType = UTType(filenameExtension: "ini") {
+      types.append(iniType)
+    }
+    panel.allowedContentTypes = types
+    return panel.runModal() == .OK ? panel.url : nil
+  }
+
+  static func importFile(_ sourceURL: URL, into targetURL: URL) throws -> (added: Int, skipped: Int, total: Int) {
+    let raw = try decodeText(from: sourceURL)
+    let parsed = parseLines(raw)
+    guard !parsed.entries.isEmpty else {
+      throw ImportError.emptyValidEntries
+    }
+    let editor = NovaPhrasesEditor(fileURL: targetURL)
+    let result = editor.appendUnique(parsed.entries)
+    try editor.save()
+    return (result.added, parsed.skipped + result.duplicates, editor.entryCount)
+  }
+}
+
 private final class NovaPhrasesEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   struct Entry {
     var code: String
@@ -802,7 +988,13 @@ private final class NovaPhrasesEditor: NSObject, NSTableViewDataSource, NSTableV
     }
   }
 
-  private func save() throws {
+  var entryCount: Int { entries.count }
+
+  func appendUnique(_ incoming: [Entry]) -> (added: Int, duplicates: Int) {
+    NovaPhraseFileImporter.merge(incoming, into: &entries)
+  }
+
+  fileprivate func save() throws {
     try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     var lines = headerComments
     if lines.isEmpty {
@@ -888,6 +1080,11 @@ private final class NovaPhrasesEditor: NSObject, NSTableViewDataSource, NSTableV
     deleteButton.frame = NSRect(x: 16, y: 16, width: 96, height: 28)
     root.addSubview(deleteButton)
 
+    let importButton = NSButton(title: "导入文件…", target: self, action: #selector(onImport))
+    importButton.bezelStyle = .rounded
+    importButton.frame = NSRect(x: 120, y: 16, width: 96, height: 28)
+    root.addSubview(importButton)
+
     let cancelButton = NSButton(title: "取消", target: self, action: #selector(onCancel))
     cancelButton.bezelStyle = .rounded
     cancelButton.keyEquivalent = "\u{1b}"
@@ -945,6 +1142,27 @@ private final class NovaPhrasesEditor: NSObject, NSTableViewDataSource, NSTableV
     guard row >= 0 && row < entries.count else { return }
     entries.remove(at: row)
     refreshUI()
+  }
+
+  @objc private func onImport() {
+    guard let src = NovaPhraseFileImporter.chooseFile(parent: tableView.window) else { return }
+    do {
+      let raw = try NovaPhraseFileImporter.decodeText(from: src)
+      let parsed = NovaPhraseFileImporter.parseLines(raw)
+      guard !parsed.entries.isEmpty else {
+        throw NovaPhraseFileImporter.ImportError.emptyValidEntries
+      }
+      let merged = appendUnique(parsed.entries)
+      refreshUI()
+      if !entries.isEmpty {
+        tableView.scrollRowToVisible(entries.count - 1)
+      }
+      statusLabel.textColor = .secondaryLabelColor
+      statusLabel.stringValue = "已导入 \(merged.added) 条（跳过 \(parsed.skipped + merged.duplicates) 条重复或无效），点「保存」生效。"
+    } catch {
+      statusLabel.textColor = .systemRed
+      statusLabel.stringValue = "导入失败：\(error.localizedDescription)"
+    }
   }
 
   @objc private func onCancel() {
