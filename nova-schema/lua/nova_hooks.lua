@@ -39,6 +39,7 @@ local STORAGE_MAX_KEYS = 1000
 local STORAGE_MAX_VAL_BYTES = 4096
 local STORAGE_MAX_TOTAL_BYTES = 65536
 local STRING_REP_MAX_BYTES = 65536
+local HOOK_MEM_LIMIT_BYTES = 8 * 1024 * 1024
 local REFRESH_KEY = 0xffd1  -- F20
 
 local kRejected, kAccepted, kNoop = 0, 1, 2
@@ -54,9 +55,17 @@ local alt_gates = {}
 local services = {}
 local hook_conflicts = {}
 local active_timed_out = false
+local active_mem_exceeded = false
 local active_paused = false
 local active_in_sandbox = false
 local active_host_calls = 0
+
+local host_set_mem_limit = type(nova_set_mem_limit) == "function" and nova_set_mem_limit or nil
+local host_pause_mem_limit = type(nova_pause_mem_limit) == "function" and nova_pause_mem_limit or nil
+
+local function is_mem_err(err)
+    return type(err) == "string" and err:find("not enough memory", 1, true) ~= nil
+end
 
 local function run_trusted(fn, ...)
     if not active_in_sandbox then return fn(...) end
@@ -67,7 +76,9 @@ local function run_trusted(fn, ...)
     end
     local prev = active_paused
     active_paused = true
+    local prev_mem_paused = host_pause_mem_limit and host_pause_mem_limit(true) or false
     local res = { pcall(fn, ...) }
+    if host_pause_mem_limit then host_pause_mem_limit(prev_mem_paused) end
     active_paused = prev
     if not res[1] then error(res[2], 0) end
     return table.unpack(res, 2)
@@ -1034,7 +1045,8 @@ end
 local function make_sandbox_env(plugin)
     local function safe_pcall(f, ...)
         local res = { pcall(f, ...) }
-        if not res[1] and active_timed_out then
+        if not res[1] and (active_timed_out or active_mem_exceeded or is_mem_err(res[2])) then
+            if is_mem_err(res[2]) then active_mem_exceeded = true end
             error(res[2], 0)
         end
         return table.unpack(res)
@@ -1042,7 +1054,8 @@ local function make_sandbox_env(plugin)
 
     local function safe_xpcall(f, msgh, ...)
         local res = { xpcall(f, msgh, ...) }
-        if not res[1] and active_timed_out then
+        if not res[1] and (active_timed_out or active_mem_exceeded or is_mem_err(res[2])) then
+            if is_mem_err(res[2]) then active_mem_exceeded = true end
             error(res[2], 0)
         end
         return table.unpack(res)
@@ -1080,6 +1093,7 @@ end
 
 local function call_sandboxed(plugin, hook_name, fn, ...)
     active_timed_out = false
+    active_mem_exceeded = false
     active_paused = false
     active_in_sandbox = true
     active_lookup_count = 0
@@ -1095,7 +1109,9 @@ local function call_sandboxed(plugin, hook_name, fn, ...)
         end
     end
     debug.sethook(timeout_hook, "", INSTRUCTION_STEP)
+    if host_set_mem_limit then host_set_mem_limit(HOOK_MEM_LIMIT_BYTES) end
     local ok, r1, r2 = pcall(fn, ...)
+    if host_set_mem_limit then host_set_mem_limit(0) end
     active_in_sandbox = false
     active_paused = false
     if prev_hook then
@@ -1104,12 +1120,18 @@ local function call_sandboxed(plugin, hook_name, fn, ...)
         debug.sethook()
     end
     local timed_out = active_timed_out
+    local mem_exceeded = active_mem_exceeded or (not ok and is_mem_err(r1))
     active_timed_out = false
+    active_mem_exceeded = false
     if timed_out then
         ok = false
         if type(r1) ~= "string" or (not r1:find("instruction limit", 1, true) and not r1:find("host call limit", 1, true)) then
             r1 = "hook instruction limit exceeded (" .. INSTRUCTION_LIMIT .. ")"
         end
+    elseif mem_exceeded then
+        ok = false
+        r1 = "hook memory limit exceeded (" .. HOOK_MEM_LIMIT_BYTES .. " bytes)"
+        collectgarbage("collect")
     end
     if not ok then
         plugin.disabled = true

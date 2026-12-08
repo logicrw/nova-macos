@@ -356,6 +356,27 @@ int main(int argc, char** argv) {
     expect_eq("reranker_gvdhrfkj_stage2_executed", saw_gvdhrfkj_rr ? "1" : "0", "1");
   }
 
+  // 9. Real-librime Lua allocator OOM isolation: string doubling, gsub doubling, and pcall-wrapped OOM.
+  if (argc >= 9) {
+    struct OomCase {
+      const char* name;
+      const char* dir;
+      const char* gen;
+    } cases[] = {
+        {"oom_concat_hook", argv[6], "oom_gen_1"},
+        {"oom_gsub_hook", argv[7], "oom_gen_2"},
+        {"oom_pcall_hook", argv[8], "oom_gen_3"},
+    };
+    for (const auto& tc : cases) {
+      r.setup("zrm", tc.dir);
+      api->set_property(sid, "nova_plugins_gen", tc.gen);
+      expect_eq((std::string(tc.name) + "_first").c_str(), r.type_and_get_cand0("nihk"), "你好");
+      r.setup("zrm", tc.dir);
+      api->set_property(sid, "nova_plugins_gen", tc.gen);
+      expect_eq((std::string(tc.name) + "_after_disable").c_str(), r.type_and_get_cand0("nihk"), "你好");
+    }
+  }
+
   api->destroy_session(sid);
   api->finalize();
   if (failures > 0) {
@@ -411,4 +432,42 @@ return {
 }
 EOF
 
-(cd "$APP/Contents/MacOS" && "$TMP/test_invariants" "$TMP/shared" "$TMP/user" "$TMP/log" "$HOOKS" "$TMP/probe_hook/")
+make_oom_hook() {
+  local dir="$1"
+  local id="$2"
+  local body="$3"
+  mkdir -p "$dir"
+  cat > "$dir/manifest.yaml" <<EOF
+id: $id
+type: hook
+name: $id
+version: 1.0.0
+author: Test
+license: MIT
+files:
+  hook.lua: 0000000000000000000000000000000000000000000000000000000000000000
+EOF
+  cat > "$dir/hook.lua" <<EOF
+return {
+  on_translate = function(input)
+$body
+  end,
+}
+EOF
+}
+
+make_oom_hook "$TMP/oom_concat" "oom_concat" '    local s = "aaaaaaaa"
+    for i = 1, 27 do s = s .. s end
+    return { { text = "SURVIVED_" .. #s, quality = 9999 } }'
+
+make_oom_hook "$TMP/oom_gsub" "oom_gsub" '    local s = "aaaaaaaa"
+    for i = 1, 27 do s = s:gsub(".", "%0%0") end
+    return { { text = "SURVIVED_" .. #s, quality = 9999 } }'
+
+make_oom_hook "$TMP/oom_pcall" "oom_pcall" '    pcall(function()
+      local s = "aaaaaaaa"
+      for i = 1, 27 do s = s .. s end
+    end)
+    return { { text = "SURVIVED", quality = 9999 } }'
+
+(cd "$APP/Contents/MacOS" && "$TMP/test_invariants" "$TMP/shared" "$TMP/user" "$TMP/log" "$HOOKS" "$TMP/probe_hook/" "$TMP/oom_concat/" "$TMP/oom_gsub/" "$TMP/oom_pcall/")

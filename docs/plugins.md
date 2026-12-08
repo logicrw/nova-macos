@@ -186,7 +186,7 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
 - **沙盒与红线强制规则：**
   - 运行时在 `nova_hooks.lua` 的严格沙盒中执行：仅暴露安全标准库子集、只读 `nova` 表（`id`、`dir`、`read_file`、`settings`、`get_setting`、`storage`、`lookup`、`lookup_pinyin`、`layout`、`sp_to_zrm`、`sp_initial`、`sp_keys`、`commit_text`、`clear_composition`、`request_idle`、`is_idle`、`set_alt_gate`、`alt_gate_allow`、`services`、`tree`、`now_ms`、`random`）与只读 `ctx`、`Candidate` 代理，禁止直接写 `ctx.input` / `ctx:set_property` / `ctx:clear` 或修改候选对象字段；存在 `nova_tree` 时严禁篡改 `cands[1]` 首选整句，无 OS / IO 访问权限。
   - `nova.now_ms()`：单调毫秒，只能用于计算间隔，不可持久化（宿主机使用单调时钟，回退环境从首次调用起相对计数，严禁当作墙钟时间戳写入 `nova.storage`）。
-  - 每次回调调用受 **50,000 条累计指令上限**、**256 次宿主调用上限**与 **64 次词典查询上限**保护，超时、超配额或报错即在本代内禁用。沙盒内 `string.rep` / `:rep()` 单次输出上限为 **65,536 字节**（64 KiB），仅限制 `string.rep` 本身，并非 Lua 分配器级全局内存上限。
+  - 每次回调调用受 **50,000 条累计指令上限**、**256 次宿主调用上限**与 **64 次词典查询上限**保护；宿主机 `librime-lua` 通过自定义 `lua_Alloc` 仅在沙盒回调内强制限制单次增量内存上限 **8 MiB**（核心词库与形码表不受限），超限触发 `LUA_ERRMEM` 立即熔断禁用并回收内存（`pcall`/`xpcall` 无法吞掉）；另对 `string.rep` / `:rep()` 保留 65,536 字节单次输出快速上限。
   - 导入校验时对 `hook.lua` 做静态扫描，若在注释与字符串之外引用了禁止的全局符号（`os.`、`io.`、`package.`、`debug.`、`require(`、`dofile(`、`loadfile(`），直接拒绝导入。
   - 插件内仍禁止包含除 `hook.lua` 之外的 `.lua` 或其他脚本/可执行文件。
 

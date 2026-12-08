@@ -1,11 +1,53 @@
 diff --git a/src/lib/lua.cc b/src/lib/lua.cc
-index 06970e9..4e7a11b 100644
+index 06970e9..9f4ea92 100644
 --- a/src/lib/lua.cc
 +++ b/src/lib/lua.cc
-@@ -1,5 +1,13 @@
+@@ -1,5 +1,102 @@
  #include "lua.h"
  #include "lua_templates.h"
 +#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++
++static void *nova_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
++  auto *a = static_cast<NovaLuaAlloc *>(ud);
++  const size_t old_size = (ptr == nullptr) ? 0 : osize;
++  if (nsize == 0) {
++    std::free(ptr);
++    if (a) {
++      a->used = (a->used >= old_size) ? (a->used - old_size) : 0;
++    }
++    return nullptr;
++  }
++  if (a && nsize > old_size && a->scoped_limit > 0 && !a->paused) {
++    const size_t delta = nsize - old_size;
++    if (delta > a->scoped_limit || a->used > a->scoped_limit - delta) {
++      return nullptr;
++    }
++  }
++  void *nptr = std::realloc(ptr, nsize);
++  if (nptr == nullptr) {
++    return nullptr;
++  }
++  if (a) {
++    if (nsize >= old_size) {
++      a->used += (nsize - old_size);
++    } else {
++      const size_t shrunk = old_size - nsize;
++      a->used = (a->used >= shrunk) ? (a->used - shrunk) : 0;
++    }
++  }
++  return nptr;
++}
++
++static int nova_lua_panic(lua_State *L) {
++  const char *msg = lua_tostring(L, -1);
++  if (msg == nullptr) {
++    msg = "error object is not a string";
++  }
++  std::fprintf(stderr, "PANIC: unprotected error in call to Lua API (%s)\n", msg);
++  return 0;
++}
 +
 +static int nova_steady_ms(lua_State *L) {
 +  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -13,15 +55,76 @@ index 06970e9..4e7a11b 100644
 +  lua_pushinteger(L, static_cast<lua_Integer>(ms));
 +  return 1;
 +}
++
++static int nova_set_mem_limit(lua_State *L) {
++  void *ud = nullptr;
++  lua_getallocf(L, &ud);
++  auto *a = static_cast<NovaLuaAlloc *>(ud);
++  if (!a) {
++    return 0;
++  }
++  lua_Integer delta = luaL_optinteger(L, 1, 0);
++  if (delta <= 0) {
++    a->scoped_limit = 0;
++    a->paused = false;
++  } else {
++    const size_t d = static_cast<size_t>(delta);
++    const size_t max_sz = ~static_cast<size_t>(0);
++    a->scoped_limit = (a->used > max_sz - d) ? max_sz : (a->used + d);
++    a->paused = false;
++  }
++  return 0;
++}
++
++static int nova_pause_mem_limit(lua_State *L) {
++  void *ud = nullptr;
++  lua_getallocf(L, &ud);
++  auto *a = static_cast<NovaLuaAlloc *>(ud);
++  if (!a) {
++    lua_pushboolean(L, 0);
++    return 1;
++  }
++  bool prev = a->paused;
++  bool next = lua_toboolean(L, 1) != 0;
++  if (next && !prev) {
++    a->paused_baseline = a->used;
++    a->paused = true;
++  } else if (!next && prev) {
++    if (a->scoped_limit > 0 && a->used > a->paused_baseline) {
++      const size_t added = a->used - a->paused_baseline;
++      const size_t max_sz = ~static_cast<size_t>(0);
++      a->scoped_limit = (a->scoped_limit > max_sz - added)
++                            ? max_sz
++                            : (a->scoped_limit + added);
++    }
++    a->paused = false;
++  }
++  lua_pushboolean(L, prev ? 1 : 0);
++  return 1;
++}
  
  namespace LuaImpl {
    int wrap_common(lua_State *L, int (*cfunc)(lua_State *)) {
-@@ -224,6 +232,13 @@ Lua::Lua() {
+@@ -216,14 +313,26 @@ namespace LuaImpl {
+ }
+ 
+ Lua::Lua() {
+-  L_ = luaL_newstate();
++  L_ = lua_newstate(&nova_lua_alloc, &alloc_);
+   if (L_) {
++    lua_atpanic(L_, &nova_lua_panic);
+     lua_pushlightuserdata(L_, (void *)&LuaImpl::luakey);
+     lua_pushlightuserdata(L_, (void *)this);
+     lua_settable(L_, LUA_REGISTRYINDEX);
  
      lua_pushcfunction(L_, &LuaImpl::pmain);
      lua_call(L_, 0, 0);
 +    lua_pushcfunction(L_, &nova_steady_ms);
 +    lua_setglobal(L_, "nova_steady_ms");
++    lua_pushcfunction(L_, &nova_set_mem_limit);
++    lua_setglobal(L_, "nova_set_mem_limit");
++    lua_pushcfunction(L_, &nova_pause_mem_limit);
++    lua_setglobal(L_, "nova_pause_mem_limit");
 +#if LUA_VERSION_NUM >= 504
 +    // Generational GC keeps large permanent tables (lexicon/dicts) in old-gen so
 +    // per-keystroke minor collections stay sub-millisecond while reclaiming userdata.
@@ -30,6 +133,40 @@ index 06970e9..4e7a11b 100644
    }
  }
  
+diff --git a/src/lib/lua.h b/src/lib/lua.h
+index fe98265..12ddad8 100644
+--- a/src/lib/lua.h
++++ b/src/lib/lua.h
+@@ -1,6 +1,7 @@
+ #ifndef LIB_LUA_H_
+ #define LIB_LUA_H_
+ 
++#include <cstddef>
+ #include <memory>
+ #include <functional>
+ #include <string>
+@@ -25,6 +26,13 @@ struct LuaErr { int status; std::string e; };
+ template <typename T>
+ using LuaResult = Result<T, LuaErr>;
+ 
++struct NovaLuaAlloc {
++  size_t used = 0;
++  size_t scoped_limit = 0;
++  size_t paused_baseline = 0;
++  bool paused = false;
++};
++
+ class Lua {
+ public:
+   Lua();
+@@ -53,6 +61,7 @@ public:
+ 
+   static Lua *from_state(lua_State *L);
+ private:
++  NovaLuaAlloc alloc_;
+   lua_State *L_;
+   // 析构期间为真（此时 lua_close 内部的 GC 正在跑，见 lua.cc 的两个守卫）
+   bool closing_ = false;
 diff --git a/src/lua_gears.cc b/src/lua_gears.cc
 index b8a1592..f38aa0d 100644
 --- a/src/lua_gears.cc

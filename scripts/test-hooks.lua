@@ -849,6 +849,37 @@ do
     check(#out_ok == 1 and out_ok[1].text == string.rep("a", 16) and #errors == 0, "small string.rep works in sandbox")
 end
 
+-- 12. Sandbox pcall/xpcall cannot swallow LUA_ERRMEM ("not enough memory")
+do
+    local function test_mem_err_unswallowable(name, wrapper)
+        local d = tmp_root .. "/" .. name .. "/"
+        mkdir(d)
+        write_file(d .. "manifest.yaml", "id: " .. name .. "\ntype: hook\n")
+        write_file(d .. "hook.lua", string.format([[
+            return {
+                on_translate = function()
+                    %s(function() error("not enough memory") end%s)
+                    return { { text = "SURVIVED" } }
+                end
+            }
+        ]], wrapper, wrapper == "xpcall" and ", function(e) return e end" or ""))
+        errors = {}
+        ctx:set_property("nova_hooks", d)
+        ctx:set_property("nova_plugins_gen", "mem_" .. name)
+        local out = {}
+        yield = function(c) out[#out + 1] = c end
+        hooks.translator.func("x", { _start = 0, _end = 1 }, env)
+        local p = hooks._plugins()[1]
+        check(p and p.disabled == true, name .. " must force circuit-break and disable hook")
+        check(#out == 0, name .. " must not yield candidate after OOM")
+        check(#errors >= 1 and errors[1]:find("memory limit exceeded", 1, true) ~= nil,
+            name .. " must log memory limit exceeded (got: " .. tostring(errors[1]) .. ")")
+    end
+
+    test_mem_err_unswallowable("mem_pcall", "pcall")
+    test_mem_err_unswallowable("mem_xpcall", "xpcall")
+end
+
 hooks.processor.fini(env)
 os.execute('rm -rf "' .. tmp_root .. '"')
 
