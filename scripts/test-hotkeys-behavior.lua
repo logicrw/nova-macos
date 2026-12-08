@@ -860,6 +860,21 @@ bindings:
     check(trk2 == 1 and tctx2.input == "aaaa", "E13 table ctrl+k swallowed while composing, got " .. tostring(trk2))
 end
 
+-- F1. 换焦点词块循环：第一块按 focus:-1（Shift+Tab）跳到最后一块；Tab、Shift+Tab 都是循环。
+do
+    for _, case in ipairs({
+        { name = "ctrl+h focus:-1", key = make_key(string.byte("h"), { ctrl = true }), gen = "80" },
+        { name = "shift+tab", key = make_key(0xff09, { shift = true }), gen = "81" },
+    }) do
+        local env, ctx = make_env({ input = "gvdhannq", gen = case.gen })
+        ctx:set_property("nova_tree", make_sample_tree(1))
+        ctx:set_property("nova_cursor", "4")
+        local rc = tree_keys.func(case.key, env)
+        check(rc == 1 and ctx:get_property("nova_cursor") == "8",
+            string.format("F1 %s on first block wraps to last: rc=%s cursor=%s", case.name, tostring(rc), tostring(ctx:get_property("nova_cursor"))))
+    end
+end
+
 os.execute('rm -rf "' .. tmp_root .. '"')
 
 if failed > 0 then
