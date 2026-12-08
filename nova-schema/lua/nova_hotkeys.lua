@@ -45,6 +45,14 @@ local BINDING_ACTIONS = {
     home = true,
     ["end"] = true,
     cycle_alt = true,
+    -- 编辑动作（给 emacs 键位这类插件绑，见 nova_tree_keys 的 edit_action）：
+    -- 删光标前/后一个字母、清空输入、删到末尾、交换光标两侧的字母、删光标前/后的一个词块。
+    backspace = true,
+    delete_char = true,
+    cancel = true,
+    kill_line = true,
+    transpose = true,
+    kill_block = true,
 }
 
 local DIRECTIONAL_ACTIONS = {
@@ -55,6 +63,7 @@ local DIRECTIONAL_ACTIONS = {
     page = true,
     select_char = true,
     cycle_alt = true,
+    kill_block = true,
 }
 
 local DEFAULT = {

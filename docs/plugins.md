@@ -149,7 +149,7 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
 
 - 必须包含 `keys.yaml`：非空 UTF-8 YAML 文件，**禁止使用 Tab 缩进**。
 - 支持预设覆盖（`letter`、`syllable`、`focus`、`resize`）和 `bindings:` 自定义按键绑定（`<按键>: <动作>[:<方向>]`）。
-- 支持的 15 种 `bindings` 动作：
+- 支持的 21 种 `bindings` 动作：
   - `letter`（`±1`，逐字母移动光标）
   - `syllable`（`±1`，按音节移动光标）
   - `focus`（`±1`，切换焦点词块，拼音/形码均生效）
@@ -164,6 +164,9 @@ keymap:                  # 可选：画键位图用（issue #31）。不写时�
   - `delete_word`（删词/遗忘用户偏好）
   - `home` / `end`（光标移到句首 / 句尾）
   - `cycle_alt`（`±1`，在焦点块备选中上下循环）
+  - `backspace` / `delete_char`（删光标前 / 后一个字母）、`cancel`（清空输入）
+  - `kill_line`（删掉光标到末尾的字母）、`transpose`（交换光标两侧的字母，光标在末尾时交换最后两个）
+  - `kill_block`（`-1` 删光标前那个词块的字母 / `1` 删光标后那个词块的字母）
 - **`bindings:` 按键安全规则**：
   - 所有可打印按键（字母、数字、标点符号）以及 `space`、`enter`、`backspace`、`tab`、`escape` **必须**包含 `ctrl` 或 `alt` 修饰键；
   - **拒绝**仅带 `shift` 的修饰组合（例如 `shift+space`、`shift+a`）；

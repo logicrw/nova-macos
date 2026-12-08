@@ -89,9 +89,10 @@ KEYMAP_ACTIONS = {
     "toggle_ascii", "toggle_punct", "toggle_full_shape",
     "page", "select_char", "commit", "select_num",
     "delete_word", "home", "end", "cycle_alt",
+    "backspace", "delete_char", "cancel", "kill_line", "transpose", "kill_block",
 }
 KEYMAP_DIRECTIONAL_ACTIONS = {
-    "letter", "syllable", "focus", "resize", "page", "select_char", "cycle_alt",
+    "letter", "syllable", "focus", "resize", "page", "select_char", "cycle_alt", "kill_block",
 }
 NON_ASCII_WS = {
     0x0085, 0x00A0, 0x1680,

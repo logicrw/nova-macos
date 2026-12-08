@@ -733,6 +733,72 @@ bindings:
     end
 end
 
+-- ============================================================================
+-- PART E: 编辑动作（emacs 键位插件）：transpose、kill_line、kill_block
+-- ============================================================================
+do
+    local edit_keymap_dir = tmp_root .. "/edit_keymap/"
+    mkdir(edit_keymap_dir)
+    write_file(edit_keymap_dir .. "keys.yaml", [[
+bindings:
+  ctrl+t: transpose
+  ctrl+k: kill_line
+  ctrl+b: letter:-1
+  alt+d: kill_block:1
+  alt+backspace: kill_block:-1
+]])
+    local gen = 40
+    local function run(input, cursor, code, mods)
+        gen = gen + 1
+        local env, ctx = make_env({ input = input, gen = tostring(gen) })
+        ctx:set_property("nova_keymap_dirs", edit_keymap_dir .. "\n")
+        ctx:set_property("nova_tree", make_sample_tree(nil))
+        if cursor then ctx:set_property("nova_cursor", tostring(cursor)) end
+        local rc = tree_keys.func(make_key(code, mods), env)
+        return rc, ctx
+    end
+    local function expect(name, rc, ctx, input, cursor)
+        local got = ctx:get_property("nova_cursor") or ""
+        check(rc == 1 and ctx.input == input and got == cursor,
+            string.format("%s: expected rc=1 input=%s cursor='%s' got rc=%s input=%s cursor='%s'",
+                name, input, cursor, tostring(rc), ctx.input, got))
+    end
+    local T, K, D = string.byte("t"), string.byte("k"), string.byte("d")
+    local rc, ctx = run("gvdhanqn", nil, T, { ctrl = true })
+    expect("E1 transpose at end swaps last two", rc, ctx, "gvdhannq", "")
+    rc, ctx = run("gvdhannq", 5, T, { ctrl = true })
+    expect("E2 transpose inside swaps around cursor and moves on", rc, ctx, "gvdhnanq", "6")
+    rc, ctx = run("gvdhannq", 3, K, { ctrl = true })
+    expect("E3 kill_line deletes to end", rc, ctx, "gvd", "")
+    rc, ctx = run("gvdhannq", nil, K, { ctrl = true })
+    expect("E4 kill_line at end does nothing", rc, ctx, "gvdhannq", "")
+    rc, ctx = run("gvdhannq", nil, 0xff08, { alt = true })
+    expect("E5 kill_block:-1 unfocused deletes last block", rc, ctx, "gvdh", "")
+    rc, ctx = run("gvdhannq", 6, 0xff08, { alt = true })
+    expect("E6 kill_block:-1 deletes from block start to cursor", rc, ctx, "gvdhnq", "4")
+    rc, ctx = run("gvdhannq", 0, D, { alt = true })
+    expect("E7 kill_block:1 deletes the block after cursor", rc, ctx, "annq", "0")
+    rc, ctx = run("gvdhannq", 0, K, { ctrl = true })
+    check(rc == 1 and ctx.input == "", "E8 kill_line from start clears input, got input=" .. ctx.input)
+
+    -- E9. 全拼输入中按带 Ctrl 的移动键：不能把键码当字母打进去（Ctrl+B 的键码就是 b）。
+    local nova_quanpin = require("nova_quanpin")
+    local env, qctx = make_env({ input = "", gen = "60" })
+    qctx.options.zrm = false
+    qctx.options.quanpin = true
+    qctx:set_property("nova_keymap_dirs", edit_keymap_dir .. "\n")
+    qctx.update_notifier = { connect = function() return { disconnect = function() end } end }
+    env.engine.schema = { config = { get_map = function() return nil end } }
+    nova_quanpin.init(env)
+    for c in ("guidang"):gmatch(".") do nova_quanpin.func(make_key(string.byte(c)), env) end
+    local before = qctx:get_property("nova_qp_raw")
+    local qrc = nova_quanpin.func(make_key(string.byte("b"), { ctrl = true }), env)
+    check(before == "guidang" and qctx:get_property("nova_qp_raw") == "guidang" and qrc == 1,
+        string.format("E9 quanpin ctrl+b letter must not insert b: before=%s after=%s rc=%s",
+            tostring(before), tostring(qctx:get_property("nova_qp_raw")), tostring(qrc)))
+    nova_quanpin.fini(env)
+end
+
 os.execute('rm -rf "' .. tmp_root .. '"')
 
 if failed > 0 then

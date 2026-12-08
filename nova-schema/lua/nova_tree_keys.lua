@@ -923,6 +923,57 @@ local function idle_toggle_allowed(key)
         or (key:alt() and key:shift())
 end
 
+-- 编辑动作（nova_hotkeys 的 backspace、delete_char、cancel、kill_line、kill_block、transpose），
+-- 给 emacs 键位这类插件绑。退格、Delete、清空补发普通的键，每种打法走自己的那套删法（全拼、别家双拼由
+-- nova_quanpin 按拼音字母删，形码由 nova_table 处理）。交换字母、删到末尾、删一个词块在这里只管自然码：
+-- 输入就是用户打的字母；全拼、别家双拼由 nova_quanpin 处理，到不了这里。
+local EDIT_KEYS = { backspace = "BackSpace", delete_char = "Delete", cancel = "Escape" }
+
+-- 光标所在的位置（没有焦点时在末尾），按输入里的双拼编码算。
+local function edit_position(ctx)
+    local cursor, focused = cursor_of(ctx)
+    return focused and cursor or #ctx.input
+end
+
+-- 把输入在 at 处的 removed 个字母换成 text，光标停在 caret（到了末尾就取消焦点）。
+local function splice(ctx, at, removed, text, caret)
+    local input = ctx.input
+    if removed >= #input and text == "" then ctx:clear() return end
+    shift_properties(ctx, at, removed, #text)
+    ctx:set_property("nova_qp_caret", "")
+    ctx:set_property("nova_alt_page", "")
+    local length = #input - removed + #text
+    if caret >= length then ctx:set_property("nova_cursor", "")
+    else ctx:set_property("nova_cursor", tostring(caret)) end
+    ctx.input = input:sub(1, at) .. text .. input:sub(at + removed + 1)
+end
+
+local function edit_action(env, action, step)
+    local ctx = env.engine.context
+    if EDIT_KEYS[action] then
+        env.engine:process_key(KeyEvent(EDIT_KEYS[action]))
+        return
+    end
+    local input, pos = ctx.input, edit_position(ctx)
+    if action == "transpose" then
+        -- 交换光标两侧的字母，光标往后移一个；光标在末尾时交换最后两个字母（同 emacs 的 C-t）。
+        local a = pos >= #input and #input - 2 or pos - 1
+        if a < 0 or a + 2 > #input then return end
+        splice(ctx, a, 2, input:sub(a + 2, a + 2) .. input:sub(a + 1, a + 1), pos >= #input and #input or a + 2)
+    elseif action == "kill_line" then
+        if pos < #input then splice(ctx, pos, #input - pos, "", pos) end
+    elseif action == "kill_block" then
+        -- 往前：删到光标前那个词块的开头；往后：删到光标后那个词块的末尾。块的位置是段内偏移。
+        local seg = ctx.composition:back()
+        local base = seg and seg._start or 0
+        for _, block in ipairs((parse_tree(ctx:get_property("nova_tree") or ""))) do
+            local from, to = block.from + base, block.to + base
+            if step < 0 and from < pos and pos <= to then splice(ctx, from, pos - from, "", from) return end
+            if step > 0 and from <= pos and pos < to then splice(ctx, pos, to - pos, "", pos) return end
+        end
+    end
+end
+
 local function func(key, env)
     if not env.enabled or key:release() or key:super() then return 2 end
     local code = key.keycode
@@ -946,6 +997,10 @@ local function func(key, env)
     end
     if not ctx:is_composing() or ctx:get_property("nova_layout_type") == "table" then return 2 end
     if key:alt() and not class then return 2 end
+    if EDIT_KEYS[action] or action == "transpose" or action == "kill_line" or action == "kill_block" then
+        edit_action(env, action, step)
+        return 1
+    end
     -- 删词。显示普通列表时（没有树，或用户在翻页）交给 Rime 自己删高亮的候选。
     if action == "delete_word" or (code == DELETE and (key:ctrl() or key:shift())) then
         local tree = ctx:get_property("nova_tree") or ""

@@ -56,7 +56,10 @@ punctuator:
 key_binder:
   bindings:
     __patch:
-      - key_bindings:/emacs_editing
+      # 不再用 emacs_editing：Ctrl+字母、Option+字母原样交给 lua/nova_tree_keys.lua，要 emacs 键位装插件市场的
+      # keymap-emacs（插件绑定见 lua/nova_hotkeys.lua）。这个预设排在 nova_tree_keys 前面，会把插件绑的
+      # Ctrl+H、Ctrl+K 先换成退格、Shift+Delete（删词），插件收不到。预设里只留 Ctrl+[ 当 Esc（见下面的 nova_escape_key）。
+      - nova_escape_key
       # 不再用 move_by_word_with_tab：Tab/Shift+Tab 原样交给 lua/nova_tree_keys.lua，
       # 换焦点块、按音节跳、伸缩各用哪组键在设置里选（lua/nova_hotkeys.lua）。
       - key_bindings:/paging_with_minus_equal
@@ -78,3 +81,8 @@ ascii_composer:
     Control_R: noop
     Caps_Lock: commit_code
     Eisu_toggle: clear
+
+# 输入中 Ctrl+[ 当 Esc（vim 用户的习惯），原来跟着 emacs_editing 预设，去掉预设后单独留下（见 key_binder）。
+nova_escape_key:
+  __append:
+    - { when: composing, accept: Control+bracketleft, send: Escape }

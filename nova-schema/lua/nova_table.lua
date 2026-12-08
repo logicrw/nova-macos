@@ -487,6 +487,14 @@ function M.keys(key, env)
         if hk_act == "commit" then
             ctx:commit()
             return 1
+        elseif hk_act == "backspace" or hk_act == "delete_char" or hk_act == "cancel" then
+            -- 编辑动作（emacs 键位插件）：补发退格、Delete、Esc，由形码自己的删法处理。
+            local names = { backspace = "BackSpace", delete_char = "Delete", cancel = "Escape" }
+            env.engine:process_key(KeyEvent(names[hk_act]))
+            return 1
+        elseif hk_act == "kill_line" or hk_act == "kill_block" or hk_act == "transpose" then
+            -- 形码按码长切字，没有拼音光标和词块编辑；吞掉，免得 Ctrl/Alt 组合键漏给应用。
+            return 1
         elseif hk_act == "home" then
             ctx:set_property("nova_table_focus", "")
             ctx.caret_pos = 0

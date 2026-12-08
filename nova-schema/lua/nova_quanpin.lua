@@ -1052,7 +1052,11 @@ local function func(key, env)
     -- 逐个字母移动、按音节跳在这里按拼音处理（键可以带 Alt/Ctrl，见 nova_hotkeys）；别的带 Alt/Ctrl 的键交给后面。
     local action, step = hotkeys.action(key, ctx)
     local move = action == "letter" or action == "syllable"
-    if (key:alt() or key:ctrl()) and not move then return 2 end
+    -- 交换字母、删到末尾、删一个词块（emacs 键位这类插件绑，见 nova_tree_keys 的 edit_action）要按拼音字母改，
+    -- 在这里做；退格、Delete、清空由 nova_tree_keys 补发普通的键，再走下面的拼音删法。
+    local edit_act = action == "transpose" or action == "kill_line" or action == "kill_block"
+    local chorded = key:alt() or key:ctrl()
+    if chorded and not move and not edit_act then return 2 end
     if env.layout == "quanpin" then
         local groups = fuzzy_groups(ctx)
         env.fuzzy = next(groups) and groups or nil
@@ -1069,10 +1073,11 @@ local function func(key, env)
         edit(env, ctx, 0, 0, string.char(code), true)
         return 1
     end
-    if env.passthrough then return 2 end
+    -- 编辑动作在这两种情况下不做事、也不交给后面（后面按双拼编码改，会和拼音对不上）。
+    if env.passthrough then return edit_act and 1 or 2 end
     -- 选了列表里的候选、只确认了前半段时，交给 Rime。
     local seg = ctx.composition:back()
-    if not seg or seg._start ~= 0 then return 2 end
+    if not seg or seg._start ~= 0 then return edit_act and 1 or 2 end
     sync(env, ctx)
     publish(env, ctx)
     local units = env.units
@@ -1095,13 +1100,14 @@ local function func(key, env)
         edit(env, ctx, raw_length, 0, ";", true)
         return 1
     end
-    if lower or upper or code == APOSTROPHE then
+    -- 带 Ctrl/Alt 的到这里只会是移动和编辑动作，不能当字母打进去（Ctrl+B 的键码就是 b）。
+    if (lower or upper or code == APOSTROPHE) and not chorded then
         if code == APOSTROPHE and raw_length == 0 then return 2 end
         if inside then edit(env, ctx, raw_cursor, 0, string.char(code), false)
         else edit(env, ctx, raw_length, 0, string.char(code), true) end
         return 1
     end
-    if code == BACKSPACE then
+    if code == BACKSPACE and not chorded then
         if inside then
             if raw_cursor > 0 then edit(env, ctx, raw_cursor - 1, 1, "", false) end
         else
@@ -1109,9 +1115,50 @@ local function func(key, env)
         end
         return 1
     end
-    if code == DELETE and not key:shift() then
+    if code == DELETE and not key:shift() and not chorded then
         if inside then edit(env, ctx, raw_cursor, 1, "", raw_cursor + 1 >= raw_length) end
         return inside and 1 or 2
+    end
+    -- 交换光标两侧的拼音字母，光标往后移一个；光标在末尾时交换最后两个（同 emacs 的 C-t）。
+    if action == "transpose" then
+        local raw = concat(units, "raw")
+        local a = inside and raw_cursor - 1 or raw_length - 2
+        if a >= 0 and a + 2 <= raw_length then
+            edit(env, ctx, a, 2, raw:sub(a + 2, a + 2) .. raw:sub(a + 1, a + 1), not inside or a + 2 >= raw_length)
+        end
+        return 1
+    end
+    -- 删到末尾（kill_line）、删光标前/后的那个词块（kill_block）。从后往前一个一个字母删：前面字母的拼音位置不变，
+    -- 每次只在改动处重切音节（edit 一次只重切几个单元）。
+    if action == "kill_line" or action == "kill_block" then
+        local from, to = raw_cursor, raw_length
+        if action == "kill_block" then
+            -- 词块的位置是双拼编码；块边界都在单元边界上，换成拼音位置。
+            local _, _, code_pos = raw_cursor_of(ctx, units, #ctx.input)
+            local function raw_at(c)
+                local r = 0
+                for _, s in ipairs(spans(units)) do
+                    if s[4] <= c then r = s[2] end
+                end
+                return r
+            end
+            from, to = nil, nil
+            for line in (ctx:get_property("nova_tree") or ""):gmatch("[^\n]+") do
+                local a, b = line:match("^[^\t]*\t(%d+)\t(%d+)")
+                a, b = tonumber(a), tonumber(b)
+                if a and step < 0 and a < code_pos and code_pos <= b then from, to = raw_at(a), raw_cursor end
+                if a and step > 0 and a <= code_pos and code_pos < b then from, to = raw_cursor, raw_at(b) end
+            end
+            if not from then return 1 end
+        end
+        if from >= to then return 1 end
+        if from == 0 and to >= raw_length then ctx:clear() return 1 end
+        for k = to - 1, from, -1 do
+            if not ctx:is_composing() then break end
+            local length = #concat(env.units, "raw")
+            edit(env, ctx, k, 1, "", k + 1 >= length)
+        end
+        return 1
     end
     -- 逐个字母移动、按音节跳，规则和 nova_tree_keys 一样：没有焦点时往左从末尾算、往右不动；
     -- 往右到末尾时焦点留在最后一块，再往右取消焦点。
