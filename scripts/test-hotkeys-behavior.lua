@@ -797,6 +797,67 @@ bindings:
         string.format("E9 quanpin ctrl+b letter must not insert b: before=%s after=%s rc=%s",
             tostring(before), tostring(qctx:get_property("nova_qp_raw")), tostring(qrc)))
     nova_quanpin.fini(env)
+
+    -- E10/E11. 全拼按拼音字母删一个词块、删到末尾（词块边界是双拼编码位置，要换成拼音位置）。
+    local function quanpin_after(cursor, code, mods)
+        gen = gen + 1
+        local qenv, c = make_env({ input = "", gen = tostring(gen) })
+        c.options.zrm = false
+        c.options.quanpin = true
+        c:set_property("nova_keymap_dirs", edit_keymap_dir .. "\n")
+        c.update_notifier = { connect = function() return { disconnect = function() end } end }
+        qenv.engine.schema = { config = { get_map = function() return nil end } }
+        nova_quanpin.init(qenv)
+        for ch in ("guidanganniu"):gmatch(".") do nova_quanpin.func(make_key(string.byte(ch)), qenv) end
+        c:set_property("nova_tree", make_sample_tree(nil))
+        c:set_property("nova_cursor", tostring(cursor))
+        local r = nova_quanpin.func(make_key(code, mods), qenv)
+        nova_quanpin.fini(qenv)
+        return r, c:get_property("nova_qp_raw"), c.input
+    end
+    local r10, raw10, in10 = quanpin_after(0, D, { alt = true })
+    check(r10 == 1 and raw10 == "anniu" and in10 == "annq",
+        string.format("E10 quanpin kill_block:1 at start: expected anniu/annq got %s/%s rc=%s", tostring(raw10), tostring(in10), tostring(r10)))
+    local r11, raw11, in11 = quanpin_after(4, K, { ctrl = true })
+    check(r11 == 1 and raw11 == "guidang" and in11 == "gvdh",
+        string.format("E11 quanpin kill_line after first block: expected guidang/gvdh got %s/%s rc=%s", tostring(raw11), tostring(in11), tostring(r11)))
+
+    -- E12. 形码：退格类补发普通键（由形码自己的删法处理），没有拼音光标的动作吞掉、不改输入。
+    write_file(edit_keymap_dir .. "keys.yaml", [[
+bindings:
+  ctrl+h: backspace
+  ctrl+k: kill_line
+  ctrl+t: transpose
+]])
+    KeyEvent = function(name) return { name = name } end
+    local tenv, tctx = make_table_env("aaaa", "70")
+    tctx:set_property("nova_keymap_dirs", edit_keymap_dir .. "\n")
+    local sent = {}
+    tenv.engine.process_key = function(_, ev) sent[#sent + 1] = ev.name return true end
+    local th = nova_table.keys(make_key(string.byte("h"), { ctrl = true }), tenv)
+    check(th == 1 and sent[1] == "BackSpace", "E12 table ctrl+h backspace re-sends BackSpace, got " .. tostring(sent[1]))
+    local tk = nova_table.keys(make_key(K, { ctrl = true }), tenv)
+    local tt = nova_table.keys(make_key(T, { ctrl = true }), tenv)
+    check(tk == 1 and tt == 1 and tctx.input == "aaaa" and #sent == 1,
+        string.format("E12 table kill_line/transpose swallowed: rc=%s/%s input=%s sent=%d", tostring(tk), tostring(tt), tctx.input, #sent))
+
+    -- E13. 没装插件时，原 emacs_editing 预设的键在输入中吞掉（不漏给应用），预设里没有的键照旧交出去；没在输入时都交出去。
+    local nenv, nctx = make_env({ input = "gvdhannq", gen = "71" })
+    nctx:set_property("nova_keymap_dirs", "")
+    nctx:set_property("nova_tree", make_sample_tree(nil))
+    local ra = tree_keys.func(make_key(string.byte("a"), { ctrl = true }), nenv)
+    local rv = tree_keys.func(make_key(string.byte("v"), { alt = true }), nenv)
+    local rt = tree_keys.func(make_key(T, { ctrl = true }), nenv)
+    check(ra == 1 and rv == 1 and rt == 2 and nctx.input == "gvdhannq",
+        string.format("E13 former emacs keys swallowed while composing: ctrl+a=%s alt+v=%s ctrl+t=%s input=%s", tostring(ra), tostring(rv), tostring(rt), nctx.input))
+    local ienv, ictx = make_env({ input = "", gen = "72" })
+    ictx:set_property("nova_keymap_dirs", "")
+    check(tree_keys.func(make_key(string.byte("a"), { ctrl = true }), ienv) == 2, "E13 idle ctrl+a passes through")
+    local tenv2, tctx2 = make_table_env("aaaa", "73")
+    tctx2:set_property("nova_keymap_dirs", "")
+    local trk = nova_table.keys(make_key(K, { ctrl = true }), tenv2)
+    local trk2 = trk == 2 and tree_keys.func(make_key(K, { ctrl = true }), tenv2) or trk
+    check(trk2 == 1 and tctx2.input == "aaaa", "E13 table ctrl+k swallowed while composing, got " .. tostring(trk2))
 end
 
 os.execute('rm -rf "' .. tmp_root .. '"')

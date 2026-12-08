@@ -984,9 +984,14 @@ local function edit(env, ctx, at, removed, text, at_end)
         if (removed > 0 and at < s[2]) or (removed == 0 and at <= s[2] and at > s[1]) then j = i break end
         if removed == 0 and at == 0 then j = 0 break end
     end
+    -- 一次删好几个字母时（删到末尾、删一个词块），窗口要盖住最后一个被删字母所在的单元。
+    local last = j
+    for i, s in ipairs(sp) do
+        if removed > 1 and at + removed - 1 < s[2] then last = i break end
+    end
     local lo, hi
-    if at_end then lo, hi = math.max(1, #units - WINDOW + 1), #units
-    else lo, hi = math.max(1, j - 1), math.min(#units, j + 2) end
+    if at_end then lo, hi = math.max(1, math.min(#units - WINDOW + 1, j - 1)), #units
+    else lo, hi = math.max(1, j - 1), math.min(#units, last + 2) end
     local start = lo <= #units and sp[lo][1] or at
     local window = concat(units, "raw", lo, hi)
     window = window:sub(1, at - start) .. text .. window:sub(at - start + removed + 1)
@@ -1128,8 +1133,7 @@ local function func(key, env)
         end
         return 1
     end
-    -- 删到末尾（kill_line）、删光标前/后的那个词块（kill_block）。从后往前一个一个字母删：前面字母的拼音位置不变，
-    -- 每次只在改动处重切音节（edit 一次只重切几个单元）。
+    -- 删到末尾（kill_line）、删光标前/后的那个词块（kill_block），一次删掉，只重切改动处的几个单元。
     if action == "kill_line" or action == "kill_block" then
         local from, to = raw_cursor, raw_length
         if action == "kill_block" then
@@ -1153,11 +1157,7 @@ local function func(key, env)
         end
         if from >= to then return 1 end
         if from == 0 and to >= raw_length then ctx:clear() return 1 end
-        for k = to - 1, from, -1 do
-            if not ctx:is_composing() then break end
-            local length = #concat(env.units, "raw")
-            edit(env, ctx, k, 1, "", k + 1 >= length)
-        end
+        edit(env, ctx, from, to - from, "", to >= raw_length)
         return 1
     end
     -- 逐个字母移动、按音节跳，规则和 nova_tree_keys 一样：没有焦点时往左从末尾算、往右不动；

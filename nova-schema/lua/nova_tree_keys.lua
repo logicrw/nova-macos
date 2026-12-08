@@ -927,6 +927,10 @@ end
 -- 给 emacs 键位这类插件绑。退格、Delete、清空补发普通的键，每种打法走自己的那套删法（全拼、别家双拼由
 -- nova_quanpin 按拼音字母删，形码由 nova_table 处理）。交换字母、删到末尾、删一个词块在这里只管自然码：
 -- 输入就是用户打的字母；全拼、别家双拼由 nova_quanpin 处理，到不了这里。
+-- 原来 emacs_editing 预设在输入中接管的键：⌃A ⌃E ⌃B ⌃F ⌃H ⌃D ⌃K ⌃G ⌃P ⌃N ⌃Y ⌃V、⌥V（⌃[ 仍由 default.yaml 当 Esc）。
+local FORMER_EMACS_KEY = { ["a" .. string.byte("v")] = true }
+for c in ("aebfhdkgpnyv"):gmatch(".") do FORMER_EMACS_KEY["c" .. string.byte(c)] = true end
+
 local EDIT_KEYS = { backspace = "BackSpace", delete_char = "Delete", cancel = "Escape" }
 
 -- 光标所在的位置（没有焦点时在末尾），按输入里的双拼编码算。
@@ -995,7 +999,13 @@ local function func(key, env)
             return 1
         end
     end
-    if not ctx:is_composing() or ctx:get_property("nova_layout_type") == "table" then return 2 end
+    if not ctx:is_composing() then return 2 end
+    -- 原来 emacs_editing 预设在输入中接管的键（现在由插件 keymap-emacs 提供）：没绑动作时输入中吞掉、不做事，
+    -- 和去掉预设前一样不落到应用里（文本框里 ⌃K 删到行尾、终端里 ⌃D 发 EOF，输入串却还在）。
+    if not action and FORMER_EMACS_KEY[(key:ctrl() and "c" or "") .. (key:alt() and "a" or "") .. (key:shift() and "s" or "") .. code] then
+        return 1
+    end
+    if ctx:get_property("nova_layout_type") == "table" then return 2 end
     if key:alt() and not class then return 2 end
     if EDIT_KEYS[action] or action == "transpose" or action == "kill_line" or action == "kill_block" then
         edit_action(env, action, step)

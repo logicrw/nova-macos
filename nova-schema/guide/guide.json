@@ -222,9 +222,9 @@
       "title": "变化：Emacs 编辑键位改成插件",
       "body": [
         "输入中按 ⌃A、⌃E、⌃B、⌃F、⌃H、⌃K 这类键移光标、删字母，不再默认生效。⌃[ 仍然等于 {key:escape}。",
-        "习惯这套键的，在「插件」页打开「Emacs 编辑键位」就能用回来，还多了 ⌃T 交换两个打反的字母、⌥F 和 ⌥B 跳词块、⌥D 和 ⌥{key:backspace} 删一个词块。"
+        "习惯这套键的，在插件中心安装并开启「Emacs 编辑键位」就能用回来，还多了 ⌃T 交换两个打反的字母、⌥F 和 ⌥B 跳词块、⌥D 和 ⌥{key:backspace} 删一个词块。"
       ],
-      "actions": [{"id": "open_settings", "arg": "plugins", "title": "打开「插件」页"}]
+      "actions": [{"id": "open_settings", "arg": "plugins", "title": "打开插件中心"}]
     },
     {
       "id": "help",
