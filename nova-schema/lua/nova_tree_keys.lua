@@ -552,6 +552,10 @@ local function choose(env, seg, blocks, chosen, alt)
     ctx:set_property("nova_alt_page", "")
     ctx:set_property("nova_cycle", "")
     ctx:set_property("nova_redecode", "")
+    -- 聚焦时选了整块（或更长的词）就退出焦点：候选列回到最左边一个还没改的可疑块，见 nova_sentences 的
+    -- pick_overview。只换了块里的一个字（或块开头的短词）时留在这块，用户多半还要看同一个词里别的字。
+    local inner = alt.to <= chosen.to and not (from == chosen.from and alt.to == chosen.to)
+    if not inner and select(2, cursor_of(ctx)) then set_cursor(ctx, #ctx.input, false) end
     ctx:refresh_non_confirmed_composition()
 end
 
@@ -578,12 +582,17 @@ local function move_syllable(ctx, step)
     ctx:refresh_non_confirmed_composition()
 end
 
--- 换焦点词块（默认 Tab/Shift+Tab，见 nova_hotkeys）：跳到上一个/下一个词块的末尾。没有焦点时往左到最后一块、往右到第一块；
--- 最后一块再往右回到没有焦点，所以一直按 Tab 是循环：第一块 … 最后一块、没有焦点、第一块。
+-- 换焦点词块（默认 Tab/Shift+Tab，见 nova_hotkeys）：跳到上一个/下一个词块的末尾。没有焦点时从挂着候选列的块
+-- （标记 o）起跳，往右到它右边一块、往左到它左边一块，到头时停在两端；没有候选列时往左到最后一块、往右到第一块。
+-- 最后一块再往右回到没有焦点，所以一直按 Tab 是循环：… 最后一块、没有焦点、（候选列右边一块）…
 local function jump_block(ctx, blocks, step)
     local cursor, focused = cursor_of(ctx)
     if not focused then
-        if #blocks > 0 then set_cursor(ctx, step < 0 and blocks[#blocks].to or blocks[1].to, true) end
+        local target = step < 0 and #blocks or 1
+        for i, block in ipairs(blocks) do
+            if block.overview then target = math.min(math.max(i + step, 1), #blocks) break end
+        end
+        if blocks[target] then set_cursor(ctx, blocks[target].to, true) end
     else
         local target
         for i = 1, #blocks do
@@ -849,6 +858,20 @@ local function turn_page(ctx, step)
     ctx:refresh_non_confirmed_composition()
 end
 
+-- 没有焦点、挂着候选列（标记 o）时往后翻页翻的是这一列：聚焦这块，显示它的第 1 页。候选列只列
+-- COLUMN_ALTS 个，焦点块每页 MAX_ALTS 个（见 nova_sentences），第 1 页已经比列里多。
+-- 没有候选列时返回 false，照旧打开整句列表或交给 Rime。
+local function page_column(ctx)
+    for _, block in ipairs((parse_tree(ctx:get_property("nova_tree") or ""))) do
+        if block.overview then
+            set_cursor(ctx, block.to, true)
+            ctx:refresh_non_confirmed_composition()
+            return true
+        end
+    end
+    return false
+end
+
 -- 输入末尾没打完的单个字母，没有时返回 nil。和 nova_sentences 的 syllables 同一套切法。
 local function pending_letter(input)
     local pos = 1
@@ -975,6 +998,7 @@ local function func(key, env)
             turn_page(ctx, step < 0 and -1 or 1)
             return 1
         end
+        if step > 0 and page_column(ctx) then return 1 end
         return 2
     end
     if action == "select_char" then
@@ -1025,6 +1049,7 @@ local function func(key, env)
         if seg.selected_index > 0 or seg.menu:prepare(1) == 0 then return 2 end
         local open = list_open(ctx)
         if (code == PAGE_DOWN) == open then return 2 end
+        if code == PAGE_DOWN and page_column(ctx) then return 1 end
         ctx:set_property("nova_list", open and "" or ctx.input)
         return 1
     end

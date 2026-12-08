@@ -695,14 +695,15 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     local head = at and flags:sub(1, at - 1) or flags
     local tail = at and flags:sub(at) or ""
     if open_ov and not head:find("f", 1, true) and not head:find("o", 1, true) then
-        -- 若当前没有任何焦点块，给目标块加上 o 标记使其备选直接带数字标号展示。
-        local any_focus = false
+        -- 若当前没有焦点块、也没有别的块挂着候选列（面板只有一列，见 nova_sentences 的 pick_overview），
+        -- 给目标块加上 o 标记使其备选直接带数字标号展示；否则备选照样挂上，Tab 到这块时才显示。
+        local taken = false
         for _, ln in ipairs(lines) do
             local fl = ln:match("^([^\t]*)") or ""
             local fh = fl:match("^([^a]*)") or fl
-            if fh:find("f", 1, true) then any_focus = true; break end
+            if fh:find("[fo]") then taken = true; break end
         end
-        if not any_focus then
+        if not taken then
             head = head .. "o"
             fields[1] = head .. tail
         end

@@ -27,6 +27,7 @@ local FUZZY_WORDS_PER_SPAN = 4
 local MAX_FUZZY_VARIANTS = 4   -- 含基础键
 local MAX_FUZZY_SYLLABLES = 3  -- 更长的词段不展开变体，控制每键查询量
 local PARTIAL_OVERVIEW_ALTS = 4  -- 末尾没打完的块先显示几个备选
+local COLUMN_ALTS = 4            -- 没有焦点时候选列最多几个备选（面板不要太高），焦点块每页 MAX_ALTS 个
 
 -- 这段编码里有没有辅助码。简拼音节里的通配符是大写字母，但不是辅助码。
 local function has_aux(code)
@@ -458,7 +459,8 @@ end
 -- nova_tree 属性：每块一行，`标记\t起\t止\t键\t文字\t备选...`，起止是段内字节偏移。
 --   标记末尾的 a数字 是这块已经稳定了几个音节（只供 nova_lm 合并人名用，不再决定冻结）。
 --   标记：首字符 1 表示用户选过，0 表示没有；含 f 是焦点块；含 c 是整句解码选了词频较低的词；
---   含 o 是没有焦点时直接显示备选的不确定块，数字键从左到右连续编号；含 u 是解码器拿不准（面板标橙）；
+--   含 o 是没有焦点时挂着候选列的块（除辅助码筛字外只有一块，见 pick_overview），数字键选它的备选；
+--   不带 o 的块也可以带备选（模型开着时给 nova_lm_filter 挑列用），面板不显示；含 u 是解码器拿不准（面板标橙）；
 --   含 s 是冻结的块（学到的切分，或选词时冻结的前文），nova_lm_filter 重选首选时不动它；
 --   含 x 是辅助码筛完还剩几个字、列成备选等用户选的块，见 choose_by_aux；
 --   含 t 是打错键后原样留下的字母块，见 tail_line。
@@ -477,7 +479,6 @@ end
 local MAX_BLOCK_SYLLABLES = 3  -- 词库有「我很喜欢」这样的短语，块太长就没有东西可选
 local MAX_ALTS = 6
 local MAX_SAME_LENGTH_ALTS = 4 -- 给别的长度留位置，切分错了才改得了
-local OVERVIEW_ALTS = 2        -- 没有焦点时每个不确定块显示几个备选
 local MAX_LABELS = 9
 -- 换几个上下文窗口（块前后各取几个音节）单独解码，至少这么多个窗口在这块的位置解出别的词，
 -- 就算解码器拿不准，面板标橙。评测里比按词频比例标准：标出的块少四成，真错的比例翻倍。
@@ -988,9 +989,11 @@ end
 
 local PAGE_LIMIT = 36  -- 翻页时最多列多少个备选
 
--- 焦点块的全部备选：第一页同原来（单字、同长度、别的长度），后面接更多的单字和同长度词。
-local function all_alternatives(env, tokens, offsets, block, cursor_syllable)
-    local result = alternatives(env, tokens, offsets, block, cursor_syllable)
+-- 焦点块的全部备选。光标在块中间（选中了一个字）时第一页先列这个字的单字，再列同长度、别的长度的词，
+-- 后面接更多的单字和同长度词；光标在块末尾（Tab、点击、翻候选列落在这里，选中的是整块）时整词在前，
+-- 单字接在所有词后面：用户要改的多半是整个词。
+local function all_alternatives(env, tokens, offsets, block, cursor_syllable, whole)
+    local result = alternatives(env, tokens, offsets, block, not whole and cursor_syllable or nil)
     local seen = { [block.text] = true }
     for _, alt in ipairs(result) do seen[alt.text .. ":" .. (alt.from or "")] = true end
     local function more(last, from, list)
@@ -1004,7 +1007,8 @@ local function all_alternatives(env, tokens, offsets, block, cursor_syllable)
         end
     end
     local length = block.last - block.first + 1
-    if cursor_syllable and length > 1 then
+    local function more_chars()
+        if not (cursor_syllable and length > 1) then return end
         local current = char_sub(block.text, cursor_syllable - block.first + 1, cursor_syllable - block.first + 1)
         local allow_current = cursor_syllable < block.last
         local chars = {}
@@ -1013,18 +1017,24 @@ local function all_alternatives(env, tokens, offsets, block, cursor_syllable)
         end
         more(cursor_syllable, offsets[cursor_syllable], chars)
     end
+    if not whole then more_chars() end
     more(block.last, nil, span_words(env, table.concat(tokens, "", block.first, block.last), length, PAGE_LIMIT))
+    if whole then more_chars() end
     return result
 end
 
--- 光标前一个字母所在的块和音节（光标在开头时取第一个字母）。没有焦点或在没打完的字母上时返回 nil。
+-- 光标前一个字母所在的块和音节（光标在开头时取第一个字母），以及光标是不是正好在块末尾。
+-- 没有焦点或在没打完的字母上时返回 nil。
 local function focused_index(env, blocks, offsets, tokens, seg)
     local cursor = tonumber(env.engine.context:get_property("nova_cursor") or "")
     if not cursor then return nil end
     cursor = math.max(cursor - seg._start - 1, 0)
     for i, block in ipairs(blocks) do
         for k = block.first, block.last do
-            if cursor >= offsets[k] and cursor < offsets[k] + #tokens[k] then return i, k end
+            if cursor >= offsets[k] and cursor < offsets[k] + #tokens[k] then
+                -- 第三个返回值：光标正好在块末尾，选中的是整块，见 all_alternatives。
+                return i, k, cursor + 1 == offsets[block.last] + #tokens[block.last]
+            end
         end
     end
     return nil
@@ -1080,25 +1090,17 @@ local function measure_block(env, block, tokens)
     block.uncertain = not block.corrected and not block.aux_words and block.disagree >= UNCERTAIN_WINDOWS
 end
 
--- 编号不够时，让最不确定的块先拿到，每块要么全有要么没有：橙的先，窗口不一致多的先，然后是紫的。
--- 末尾没打完的块最优先：用户这会儿就在打它。双拼简拼（sp_abbrev）末尾单声母每打一个字都会出现，
--- 不在这里自动弹备选，免得候选框每敲一字一闪一收（需要换字按 Tab/↓）。
+-- 没有焦点时面板上只有一列候选：挂在最后一个选过的块右边、最左边的可疑块（橙、紫）下面，
+-- 选完这块变绿，下一次出树时列自然移到右边下一个可疑块，右边没有就收起；没有可疑块时挂在末尾没打完的块下面。
+-- 单块短词、全拼整串重切出整词的首块优先。按左边找而不是按最可疑找：继续打字时左边的块最稳，列不会来回跳。
+-- 辅助码筛字的块例外：编号全给它，别的块不给备选。
+-- nova_lm 插件开着时橙块由它定（这里的 uncertain 恒为假），所以给每个没固定的块都把列表放进
+-- block.listed（树里带上、但不标 o），由 nova_lm_filter 挑出挂列的那一块，见 nova_lm.cc。
+-- 双拼简拼（sp_abbrev）末尾单声母不自动弹备选，免得候选框每敲一字一闪一收（需要换字按 Tab/↓）。
 local function pick_overview(env, blocks, tokens, offsets, partial)
     local context = env.engine and env.engine.context
     local mode = context and context:get_property("nova_overview_mode") or ""
     if mode == "off" then return end
-    local labels = 0
-    if mode ~= "focus_only" and partial and #blocks > 0 then
-        local block = blocks[#blocks]
-        if block.last == #tokens and not block.overview then
-            local alts = alternatives(env, tokens, offsets, block)
-            for i = #alts, PARTIAL_OVERVIEW_ALTS + 1, -1 do alts[i] = nil end
-            if #alts > 0 then
-                block.overview = alts
-                labels = labels + #alts
-            end
-        end
-    end
     -- 辅助码筛完还剩几个字的块：编号全给它，按词库顺序列出，别的块这时不给备选。
     local aux_labels = 0
     for _, block in ipairs(blocks) do
@@ -1107,66 +1109,68 @@ local function pick_overview(env, blocks, tokens, offsets, partial)
             local weights = span_weights(env, block.key, last - block.first + 1)
             local alts = {}
             for _, text in ipairs(block.aux_words) do
-                if labels + #alts >= MAX_LABELS then break end
+                if aux_labels + #alts >= MAX_LABELS then break end
                 if text ~= block.text then
                     alts[#alts + 1] = { text = text, to = offsets[last] + #tokens[last], share = share_of(weights, text) }
                 end
             end
             if #alts > 0 then block.overview = alts end
-            labels = labels + #alts
             aux_labels = aux_labels + #alts
         end
     end
     if aux_labels > 0 or mode == "focus_only" then return end
+    local function list_of(block, limit)
+        local alts = alternatives(env, tokens, offsets, block)
+        for i = #alts, limit + 1, -1 do alts[i] = nil end
+        return #alts > 0 and alts or nil
+    end
     -- 单块短词自适应（短词组直选直上屏，继续连打成多块后自动收起回到整句视图）：
-    -- 仅当整串输入为单一非固定、非辅助码块时，直接常显最多 5 个同音备选。
+    -- 仅当整串输入为单一非固定、非辅助码块时，直接常显同音备选（和候选列一样最多 COLUMN_ALTS 个）。
     if #blocks == 1 and not partial then
         local block = blocks[1]
-        if not block.pinned and not block.aux_words and not block.overview then
-            local alts = alternatives(env, tokens, offsets, block)
-            local limit = math.min(5, MAX_LABELS)
-            for i = #alts, limit + 1, -1 do alts[i] = nil end
-            if #alts > 0 then
-                block.overview = alts
-                labels = labels + #alts
-            end
-            return
-        end
+        if not block.pinned then block.overview = list_of(block, COLUMN_ALTS) end
+        return
     end
-    -- 全拼整串（2–4 音节）被误切为多块时，若存在合法整串重切实词（如 xinxianquan -> 信息安全、
+    -- 1. 全拼整串（2–4 音节）被误切为多块时，若存在合法整串重切实词（如 xinxianquan -> 信息安全、
     -- qiongxiongjie -> 穷凶极恶、gongjingai -> 宫颈癌、danganguan -> 档案馆），直接挂在首块常显备选，免按 Tab。
-    if env.is_quanpin and #blocks > 1 and #tokens <= 4 and not partial and not blocks[1].pinned and not blocks[1].aux_words then
+    -- 比可疑块优先：整串打成一个词时用户要的多半就是它。
+    local placed = false
+    if env.is_quanpin and #blocks > 1 and #tokens <= 4 and not partial and not blocks[1].pinned then
         local whole_alts, whole_seen = {}, {}
         for _, b in ipairs(blocks) do whole_seen[b.text] = true end
         if add_quanpin_span_splits(env, tokens, offsets, 1, #tokens, whole_alts, whole_seen, 2) > 0 then
-            blocks[1].overview = blocks[1].overview or {}
-            for _, alt in ipairs(whole_alts) do
-                if labels < MAX_LABELS then
-                    blocks[1].overview[#blocks[1].overview + 1] = alt
-                    labels = labels + 1
-                end
-            end
+            for i = #whole_alts, COLUMN_ALTS + 1, -1 do whole_alts[i] = nil end
+            blocks[1].overview = whole_alts
+            placed = true
         end
     end
-    local uncertain = {}
-    for _, block in ipairs(blocks) do
-        if block.uncertain or block.corrected then
-            uncertain[#uncertain + 1] = block
+    -- 2. 最左边的可疑块，只找最后一个选过的块右边的：选完一块，列往右走到下一个；右边改完就收起，
+    --    不回头挂到左边（左边常是跟着选词重算才变色的块，列跳回去用户会觉得莫名其妙），想改按 Shift+Tab。
+    local last_pinned = 0
+    for i, block in ipairs(blocks) do if block.pinned then last_pinned = i end end
+    local function first_suspicious(from, to)
+        for i = from, to do
+            local block = blocks[i]
+            if not block.pinned and (block.uncertain or block.corrected) then
+                block.overview = list_of(block, COLUMN_ALTS)
+                if block.overview then return true end
+            end
+        end
+        return false
+    end
+    placed = placed or first_suspicious(last_pinned + 1, #blocks)
+    -- 3. 末尾没打完的块：用户这会儿就在打它。
+    if not placed and partial and #blocks > 0 then
+        local block = blocks[#blocks]
+        if block.last == #tokens and not block.pinned then
+            block.overview = list_of(block, PARTIAL_OVERVIEW_ALTS)
+            placed = block.overview ~= nil
         end
     end
-    table.sort(uncertain, function(a, b)
-        if a.uncertain ~= b.uncertain then return a.uncertain end
-        if a.disagree ~= b.disagree then return a.disagree > b.disagree end
-        return (a.share or 100) < (b.share or 100)
-    end)
-    for _, block in ipairs(uncertain) do
-        if not block.overview then
-            local alts = alternatives(env, tokens, offsets, block)
-            for i = #alts, OVERVIEW_ALTS + 1, -1 do alts[i] = nil end
-            if #alts > 0 and labels + #alts <= MAX_LABELS then
-                block.overview = alts
-                labels = labels + #alts
-            end
+    -- 模型开着时，别的块也带上列表，模型标橙的块可能不是这里挑的那块。
+    if env.lm_orange then
+        for _, block in ipairs(blocks) do
+            if not block.pinned and not block.overview then block.listed = list_of(block, COLUMN_ALTS) end
         end
     end
 end
@@ -1204,7 +1208,7 @@ local function display_key(tokens, first, last, partial)
     return table.concat(parts)
 end
 
-local function serialize(env, blocks, tokens, offsets, focus, ages, cursor_syllable, partial)
+local function serialize(env, blocks, tokens, offsets, focus, ages, cursor_syllable, partial, whole)
     for _, block in ipairs(blocks) do measure_block(env, block, tokens) end
     pick_overview(env, blocks, tokens, offsets, partial)
     local lines = {}
@@ -1222,13 +1226,13 @@ local function serialize(env, blocks, tokens, offsets, focus, ages, cursor_sylla
         flags = flags .. "a" .. (ages[from .. ":" .. to .. ":" .. block.text] or 0)
         local fields = { flags, tostring(offsets[block.first]), tostring(offsets[block.last] + #tokens[block.last]),
                          display_key(tokens, block.first, block.last, partial), field(block.text, block.share) }
-        local alts = block.overview or {}
+        local alts = block.overview or block.listed or {}
         if i == focus then
             -- 焦点块的备选按页给出，每页 MAX_ALTS 个；页码越界时收到最后一页。
             -- ↓/↑ 换词时（nova_cycle 对得上）显示开始换词时记下的列表，当前用的那项高亮，页码跟着它走。
             local all, current = cycling_list(env)
             if not all then
-                all = all_alternatives(env, tokens, offsets, block, cursor_syllable)
+                all = all_alternatives(env, tokens, offsets, block, cursor_syllable, whole)
                 local saved = {}
                 for _, alt in ipairs(all) do
                     saved[#saved + 1] = string.format("%d:%d:%s\n", alt.from or from, alt.to, alt.text)
@@ -1469,11 +1473,11 @@ local function build_tree(env, tokens, seg, cand, stop, partial)
         context:set_property("nova_tree_groups", table.concat(groups, "\n"))
     end
     choose_by_aux(env, blocks, tokens, offsets)
-    local focus, cursor_syllable = focused_index(env, blocks, offsets, tokens, seg)
+    local focus, cursor_syllable, whole = focused_index(env, blocks, offsets, tokens, seg)
     -- 没打完的音节不算稳定，只在完成音节时加一。
     local grew = not same_input and not partial and stop == seg._end
     local tree = serialize(env, blocks, tokens, offsets, focus, block_ages(previous, grew and 1 or 0),
-                           cursor_syllable, partial)
+                           cursor_syllable, partial, whole)
     if not (next(pins) or env.tree_debug or top_text(blocks) ~= cand.text) then return tree end
     -- 待定音节也算在候选里，空格直接上屏补全结果。
     local replacement = Candidate("sentence", seg._start, stop, top_text(blocks), env.tree_debug and tree or "")

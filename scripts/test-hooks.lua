@@ -509,6 +509,16 @@ files:
     check(tree_imm:find("LLM", 1, true) ~= nil, "abbrev_plugin injected LLM in immediate mode")
     check(tree_imm:find("你好\031\0313\0310\031nihk", 1, true) ~= nil, "typo_plugin composed lookup alt onto same block")
 
+    -- 面板只有一列：别的块已经挂着候选列（标记 o）时，插件的备选照样挂上，但不再打开第二列。
+    ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31\n0oa0\t3\t5\tzz\t在\31\t再\31\0315")
+    ctx:set_property("nova_plugins_gen", "10b")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 3, "老流氓") }), env)
+    local tree_col = ctx:get_property("nova_tree") or ""
+    local first_line = tree_col:match("^[^\n]*") or ""
+    check(first_line:find("LLM", 1, true) ~= nil, "single column: plugin alts still attached to block 1")
+    check(first_line:match("^[^\t]*"):find("o", 1, true) == nil,
+        "single column: plugin does not open a second column while another block has o, got " .. first_line:match("^[^\t]*"))
+
     -- Remember custom mixed-case abbreviation via on_commit + storage
     ctx:fire_commit("Llm")
     ctx:set_property("nova_tree", "0a0\t0\t3\tllm\t老流氓\31")

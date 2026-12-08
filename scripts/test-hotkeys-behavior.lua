@@ -432,6 +432,65 @@ do
             tostring(rc_sp), st2.commit_calls()))
 end
 
+-- A-col. 单列候选：没有焦点时 Tab 从挂着候选列（标记 o）的块起跳；聚焦时选整词退出焦点、只换一个字留在原块。
+do
+    -- 三块 gvdh|annq|fhzl，候选列挂在第 2 块。
+    local function column_tree(focused_idx)
+        local function flags(i, base) return focused_idx == i and "0fa0" or base end
+        return table.concat({
+            flags(1, "0a0") .. "\t0\t4\tgvdh\t归档" .. SEP .. "\t鬼当" .. SEP .. SEP .. "4" ..
+                "\t档" .. SEP .. SEP .. "4" .. SEP .. "2",
+            flags(2, "0oa0") .. "\t4\t8\tannq\t按钮" .. SEP .. "\t暗牛" .. SEP .. SEP .. "8",
+            flags(3, "0a0") .. "\t8\t12\tfhzl\t放在" .. SEP,
+        }, "\n")
+    end
+    local env, ctx = make_env({ input = "gvdhannqfhzl" })
+    ctx:set_property("nova_tree", column_tree(nil))
+    tree_keys.func(make_key(string.byte("l"), { ctrl = true }), env)
+    check(ctx:get_property("nova_cursor") == "12",
+        string.format("column Tab: expected focus on block right of column (cursor 12) got '%s'",
+            tostring(ctx:get_property("nova_cursor"))))
+
+    local env2, ctx2 = make_env({ input = "gvdhannqfhzl" })
+    ctx2:set_property("nova_tree", column_tree(nil))
+    tree_keys.func(make_key(string.byte("h"), { ctrl = true }), env2)
+    check(ctx2:get_property("nova_cursor") == "4",
+        string.format("column Shift+Tab: expected focus on block left of column (cursor 4) got '%s'",
+            tostring(ctx2:get_property("nova_cursor"))))
+
+    -- 聚焦第 1 块，选整词「鬼当」：退出焦点。
+    local env3, ctx3 = make_env({ input = "gvdhannqfhzl" })
+    ctx3:set_property("nova_tree", column_tree(1))
+    ctx3:set_property("nova_cursor", "4")
+    tree_keys.func(make_key(string.byte("1"), { alt = true }), env3)
+    check((ctx3:get_property("nova_cursor") or "") == "",
+        string.format("column whole-word choose: expected focus cleared got '%s'",
+            tostring(ctx3:get_property("nova_cursor"))))
+
+    -- 聚焦第 1 块，只换第 2 个字「档」：留在这块。
+    local env4, ctx4 = make_env({ input = "gvdhannqfhzl" })
+    ctx4:set_property("nova_tree", column_tree(1))
+    ctx4:set_property("nova_cursor", "4")
+    tree_keys.func(make_key(string.byte("2"), { alt = true }), env4)
+    check(ctx4:get_property("nova_cursor") == "4",
+        string.format("column single-char choose: expected focus kept (cursor 4) got '%s'",
+            tostring(ctx4:get_property("nova_cursor"))))
+    check((ctx4:get_property("nova_pins") or ""):find("2:4:dh:h:档", 1, true) ~= nil,
+        string.format("column single-char choose: expected pin '2:4:dh:h:档' got '%s'",
+            tostring(ctx4:get_property("nova_pins"))))
+
+    -- 没有焦点时 PageDown 翻候选列：聚焦挂列的第 2 块，从第 1 页看起，不打开整句列表。
+    local env5, ctx5 = make_env({ input = "gvdhannqfhzl" })
+    ctx5:set_property("nova_tree", column_tree(nil))
+    local rc5 = tree_keys.func(make_key(0xff56), env5)
+    check(rc5 == 1 and ctx5:get_property("nova_cursor") == "8"
+            and (ctx5:get_property("nova_alt_page") or "") == ""
+            and (ctx5:get_property("nova_list") or "") == "",
+        string.format("column PageDown: expected focus 8, first page, no list; got rc=%s cursor=%s page=%s list=%s",
+            tostring(rc5), tostring(ctx5:get_property("nova_cursor")),
+            tostring(ctx5:get_property("nova_alt_page")), tostring(ctx5:get_property("nova_list"))))
+end
+
 -- ============================================================================
 -- PART B: REAL nova_table.keys(key, env) for ALL 9 actions with temp table.tsv
 -- ============================================================================

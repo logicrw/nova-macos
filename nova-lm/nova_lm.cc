@@ -3711,13 +3711,15 @@ class NovaLmFilter : public rime::Filter {
           if (it != last_marks_.end()) blk.mark = it->second;
         }
 
-    // Orange blocks get the GPT-2 alternative first. Overview alternatives share nine number
-    // keys, two per block: orange blocks first (least sure first), then purple ones as before.
-    const int kAlts = 2, kLabels = 9;
-    vector<int> order;
-    for (int i = 0; i < (int)blocks.size(); i++) order.push_back(i);
-    // Blocks narrowed by an aux code keep nova_sentences' list and all the labels: the user is
-    // choosing there right now, so no orange and no alternatives elsewhere.
+    // One candidate column when nothing is focused (see pick_overview in nova_sentences.lua). It hangs
+    // under the leftmost orange or purple block right of the last chosen one, the model's alternative
+    // first; once that block is chosen it turns green and the next tree hangs the column on the next one,
+    // folding away when none is left on the right. With
+    // no such block it stays where nova_sentences put it (the unfinished tail, a single short block); a
+    // quanpin whole-input split comes first. While the model is on nova_sentences lists alternatives for every
+    // block, so whichever block is picked here has them. Blocks narrowed by an aux code keep
+    // nova_sentences' list and all the labels: the user is choosing there right now.
+    const size_t kColumnAlts = 4;  // COLUMN_ALTS in nova_sentences: the panel stays short
     auto *ctx = engine_->context();
     const string overview_mode = ctx ? ctx->get_property("nova_overview_mode") : "";
     const bool overview_off = overview_mode == "off";
@@ -3725,14 +3727,20 @@ class NovaLmFilter : public rime::Filter {
     auto orange = [&](const Block &b) {
       return !b.chosen && !b.aux && b.conf < tau_;
     };
-    bool any_aux = typo_alts;
-    for (const auto &b : blocks) any_aux = any_aux || b.aux;
-    std::stable_sort(order.begin(), order.end(), [&](int x, int y) {
-      if (blocks[x].aux != blocks[y].aux) return blocks[x].aux;
-      bool ox = orange(blocks[x]), oy = orange(blocks[y]);
-      if (ox != oy) return ox;
-      return ox && blocks[x].conf < blocks[y].conf;
-    });
+    auto head_has = [](const Block &b, char c) {
+      const string &flags = b.fields[0];
+      return flags.find(c) < flags.find('a');
+    };
+    // The panel draws purple over orange, so a block GPT-2 marks orange drops nova_sentences'
+    // purple flag: orange is the measured signal (90% of orange blocks are wrong).
+    auto purple = [&](const Block &b) {
+      return !b.chosen && !b.aux && head_has(b, 'c') && !orange(b) && !b.swapped;
+    };
+    bool any_aux = typo_alts, any_focus = false;
+    for (const auto &b : blocks) {
+      any_aux = any_aux || b.aux;
+      any_focus = any_focus || b.focus;
+    }
     if (has_rr_map && rr_s1_winner.size() == top.size()) {
       for (auto &blk : blocks) {
         if (!blk.chosen && !blk.aux && !blk.focus && !blk.abbr && blk.b <= top.size() &&
@@ -3742,62 +3750,105 @@ class NovaLmFilter : public rime::Filter {
       }
     }
 
-    int labels = 0;
-    for (int i : order) {
+    const bool single_block = blocks.size() == 1 && typo_lines.empty();
+    // The column's entries for block i: suspicious blocks get the model's alternative (if orange) and
+    // then nova_sentences' list; the fallback block keeps what nova_sentences gave it.
+    auto column_alts = [&](int i, bool suspicious) {
+      const Block &blk = blocks[i];
+      vector<string> alts;
+      const string own = split(blk.fields[4], '\x1f')[0];
+      const size_t max_alts = kColumnAlts;
+      const bool single_block_lm_alt = single_block && (m.lexicon.empty() || m.lexicon.count(blk.alt) > 0);
+      const bool lm_alt_added = (orange(blk) || single_block_lm_alt) && !blk.alt.empty() && encode(blk.alt) != own;
+      if (lm_alt_added) alts.push_back(encode(blk.alt) + "\x1f\x1f" + blk.fields[2]);
+      if (!suspicious && !blk.abbr && !single_block && i == 0 && blocks.size() > 1 && typo_lines.empty()) {
+        // 保留全拼整串重切出的实词备选（如 xinxianquan->信息安全、gongjingai->宫颈癌、danganguan->档案馆）。
+        const string &end_pos = blocks.back().fields[2];
+        for (size_t k = 5; k < blk.fields.size() && alts.size() < max_alts; k++) {
+          auto parts = split(blk.fields[k], '\x1f');
+          if (parts.size() >= 3 && parts[2] == end_pos && parts[0] != own) alts.push_back(blk.fields[k]);
+        }
+        return alts;
+      }
+      for (size_t k = 5; k < blk.fields.size() && alts.size() < max_alts; k++) {
+        string alt = split(blk.fields[k], '\x1f')[0];
+        if (alt != own && !(lm_alt_added && alt == encode(blk.alt))) alts.push_back(blk.fields[k]);
+      }
+      return alts;
+    };
+    int column = -1;
+    vector<string> column_list;
+    if (!overview_off && !overview_focus_only && !any_aux && !any_focus) {
+      // A quanpin input nova_sentences could read as one whole word (xinxianquan -> 信息安全) keeps that
+      // list on the first block ahead of any suspicious block: the whole word is most likely what was meant.
+      if (ctx && ctx->get_option("quanpin") && blocks.size() > 1 && !blocks[0].chosen && head_has(blocks[0], 'o')) {
+        bool whole = false;
+        for (size_t k = 5; k < blocks[0].fields.size() && !whole; k++) {
+          auto parts = split(blocks[0].fields[k], '\x1f');
+          whole = parts.size() >= 3 && parts[2] == blocks.back().fields[2];
+        }
+        if (whole) {
+          column_list = column_alts(0, false);
+          column = 0;
+        }
+      }
+      // Only right of the last chosen block: the column moves on after a choice and folds away once the
+      // right side is done, instead of jumping back to a block on the left that the choice re-decoded.
+      int last_chosen = -1;
+      for (int i = 0; i < (int)blocks.size(); i++)
+        if (blocks[i].chosen) last_chosen = i;
+      for (int i = last_chosen + 1; i < (int)blocks.size() && column < 0; i++)
+        if (orange(blocks[i]) || purple(blocks[i])) {
+          column_list = column_alts(i, true);
+          if (!column_list.empty()) column = i;
+        }
+      // The fallback is only where nova_sentences hung the column for its own reasons (tail, single block):
+      // a purple block it picked that GPT-2 re-picked or turned orange was already judged above.
+      for (int i = 0; i < (int)blocks.size() && column < 0; i++)
+        if (!blocks[i].chosen && head_has(blocks[i], 'o') && !head_has(blocks[i], 'c')) {
+          column_list = column_alts(i, false);
+          if (!column_list.empty()) column = i;
+        }
+    }
+
+    for (int i = 0; i < (int)blocks.size(); i++) {
       Block &blk = blocks[i];
       string &flags = blk.fields[0];
       size_t age = flags.find('a');
       string head = flags.substr(0, age), tail = age == string::npos ? "" : flags.substr(age);
-      bool purple = head.find('c') != string::npos, had_overview = head.find('o') != string::npos;
-      // The panel draws purple over orange, so a block GPT-2 marks orange drops nova_sentences'
-      // purple flag: orange is the measured signal (90% of orange blocks are wrong).
+      const bool had_overview = head.find('o') != string::npos;
       string kept;
       for (char c : head)
         if (c != 'o' && c != 'u' && c != 'r' && !(c == 'c' && (orange(blk) || blk.swapped))) kept += c;
       if (blk.aux) {
         flags = kept + (had_overview ? "o" : "") + tail;
-        labels += (int)blk.fields.size() - 5;
         continue;
       }
       if (blk.focus) {  // the focused block's paged list stays as nova_sentences made it
         if (orange(blk)) kept += 'u';
         flags = kept + tail;
+        // ...except that an orange block's first page starts with the model's alternative, the first
+        // entry its column showed before the block was focused (= on the column focuses it). Not while
+        // ↓/↑ cycles (h): that list and its highlight come from nova_sentences.
+        const bool first_page = tail.find('p') == string::npos || tail.find("p1/") != string::npos;
+        const string own = split(blk.fields[4], '\x1f')[0];
+        if (orange(blk) && first_page && tail.find('h') == string::npos && !blk.alt.empty() &&
+            encode(blk.alt) != own) {
+          const string alt = encode(blk.alt);
+          bool listed = false;
+          for (size_t k = 5; k < blk.fields.size() && !listed; k++) listed = split(blk.fields[k], '\x1f')[0] == alt;
+          if (!listed)
+            blk.fields.insert(blk.fields.begin() + 5, alt + "\x1f\x1f" + blk.fields[2] + "\x1f" + blk.fields[1]);
+        }
         continue;
       }
-      vector<string> alts;
-      string own = split(blk.fields[4], '\x1f')[0];
-      const bool single_block = (blocks.size() == 1 && typo_lines.empty() && !blk.chosen && !blk.aux && !blk.focus);
-      const int max_alts = single_block ? 5 : kAlts;
-      const bool single_block_lm_alt =
-          single_block && (m.lexicon.empty() || m.lexicon.count(blk.alt) > 0);
-      bool lm_alt_added = (orange(blk) || single_block_lm_alt) && !blk.alt.empty() && encode(blk.alt) != own;
-      if (lm_alt_added) alts.push_back(encode(blk.alt) + "\x1f\x1f" + blk.fields[2]);
-      // 待定音节（abbr：display key 里的 V）与单块短词（single_block）的备选直接保留，
-      // 便于单块短词一键选词并立即上屏；输入继续增长成多块后自动收起回到整句树视图。
-      bool skip_lm_alt = (blk.abbr || single_block) ? lm_alt_added : !blk.alt.empty();
-      if (had_overview && (orange(blk) || purple || blk.abbr || single_block)) {
-        for (size_t k = 5; k < blk.fields.size() && (int)alts.size() < max_alts; k++) {
-          string alt = split(blk.fields[k], '\x1f')[0];
-          if ((!skip_lm_alt || blk.alt.empty() || alt != encode(blk.alt)) && alt != own) alts.push_back(blk.fields[k]);
-        }
-      } else if (had_overview && i == 0 && blocks.size() > 1 && typo_lines.empty() && !blk.chosen && !blk.aux && !blk.focus) {
-        // 保留全拼整串重切出的实词备选（如 xinxianquan->信息安全、gongjingai->宫颈癌、danganguan->档案馆）。
-        const string &end_pos = blocks.back().fields[2];
-        for (size_t k = 5; k < blk.fields.size() && (int)alts.size() < max_alts; k++) {
-          auto parts = split(blk.fields[k], '\x1f');
-          if (parts.size() >= 3 && parts[2] == end_pos && parts[0] != own) alts.push_back(blk.fields[k]);
-        }
-      }
-      if (overview_off || overview_focus_only || any_aux || alts.empty() || labels + (int)alts.size() > kLabels)
-        alts.clear();
-      labels += (int)alts.size();
-      if (!alts.empty()) kept += 'o';
+      if (i == column) kept += 'o';
       if (orange(blk)) kept += 'u';
       if (blk.refined) kept += 'r';
       if (blk.mark) kept += blk.mark;
       flags = kept + tail;
       blk.fields.resize(5);
-      blk.fields.insert(blk.fields.end(), alts.begin(), alts.end());
+      if (i == column) blk.fields.insert(blk.fields.end(), column_list.begin(), column_list.end());
     }
 
     std::ostringstream os, dbg;
