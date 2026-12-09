@@ -246,8 +246,11 @@ local function tree(...) return table.concat({ ... }, "\n") end
 -- 记成学到的词：轨迹里的一行。
 local function learnt(code, text) return "learned.put " .. code .. " " .. text end
 -- nova_learned.txt 的一行：编码、文字、最近一次手动选的时间（默认是现在的假时钟）、被退回。
-local function row(code, text, time, rejected)
-    return table.concat({ code, text, tostring(time or clock), rejected and "1" or "0" }, "\t") .. "\n"
+-- picks：手动选过的次数，1 次（默认）不写这一列。
+local function row(code, text, time, rejected, picks)
+    local fields = { code, text, tostring(time or clock), rejected and "1" or "0" }
+    if picks and picks > 1 then fields[5] = tostring(picks) end
+    return table.concat(fields, "\t") .. "\n"
 end
 
 local n = 0
@@ -391,7 +394,7 @@ local function run()
         ctx.properties.nova_tree = tree(block("1a0", 0, 4, "gvdh", "归档"), block("0a0", 4, 8, "annq", "按钮"))
         librime_commit(ctx, "归档按钮")
         expect({ learnt("gvdh", "归档") }, "2a 第 2 次上屏：再记一次")
-        files(nil, row("gvdh", "归档"), "2a 第 2 次：时间刷新、还是一行")
+        files(nil, row("gvdh", "归档", nil, false, 2), "2a 第 2 次：时间刷新、还是一行、次数 2")
     end
 
     -- 2b. 选过的块（没有换词记录）在右边：只记这个词，不带左邻块记 nova_bounds（规则 1）。
@@ -664,7 +667,7 @@ local function run()
         ctx, env = start("ubdk", opts)
         eq(digit(env, 1), 1, "9b 再选一次")
         expect({ learnt("ubdk", "首道"), "ctx:select 1" }, "9b 再选一次")
-        files(nil, row("ubdk", "首道"), "9b 时间刷新、还是一行")
+        files(nil, row("ubdk", "首道", nil, false, 2), "9b 时间刷新、还是一行")
     end
 
     -- 9c. 3 字以上：一次就记，走 ctx:select。
@@ -706,8 +709,8 @@ local function run()
         files(nil, row("ubdk", "首道", 5, true) .. row("ubdk", "收到"), "9d2")
     end
 
-    -- 9d3. 被换掉的词是常用词（like 学到了「立刻」，立刻是常用词）：不标被退回，那一条原样不动（位置、时间、标记），
-    -- 也不告诉 nova_lm 忘掉它；新词照学、走 ctx:select。
+    -- 9d3. 被换掉的词是常用词（like 学到了「立刻」，立刻是常用词）：1.0.6 起常用词不再锁第 1 位，和别的学到的词一样
+    -- 标被退回、告诉 nova_lm 忘掉；新词照学、走 ctx:select。
     do
         fresh()
         write(L, row("like", "立刻", 1))
@@ -715,9 +718,9 @@ local function run()
             tree = tree(block("0oa0", 0, 4, "like", "立刻", { { "李克", 4 } })),
             cands = { { "立刻", 0, 4 }, { "李克", 0, 4 } } })
         digit(env, 1)
-        expect({ learnt("like", "李克"), "ctx:select 1" }, "9d3 原字是常用词：不退回、新词照学")
-        files(nil, row("like", "立刻", 1) .. row("like", "李克"), "9d3 立刻那一条原样")
-        eq(ctx:get_property("nova_lm_forget"), "", "9d3 不告诉 nova_lm 忘掉常用词")
+        expect({ "learned.reject like 立刻", learnt("like", "李克"), "ctx:select 1" }, "9d3 原字是常用词：照样退回、新词照学")
+        files(nil, row("like", "立刻", 1, true) .. row("like", "李克"), "9d3 立刻标成被退回")
+        eq(ctx:get_property("nova_lm_forget"), "立刻\n", "9d3 告诉 nova_lm 忘掉")
     end
 
     -- 9d4. 用户选的整段备选，nova_lm 在上屏通知里要知道它是用户明确选的（nova_lm_chosen = 上屏的文字）；
@@ -912,7 +915,7 @@ local function run()
         eq(ctx:get_property("nova_lm_forget"), "鬼当\n", "10a 告诉 nova_lm 忘掉被退回的词")
     end
 
-    -- 10a2. 同 10a，被换掉的是常用词（学到过的「立刻」换成「李克」）：不退回、存储里那一条原样，新词照学。
+    -- 10a2. 同 10a，被换掉的是常用词（学到过的「立刻」换成「李克」）：1.0.6 起照样退回，新词照学。
     do
         fresh()
         write(L, row("like", "立刻", 1))
@@ -922,9 +925,9 @@ local function run()
         eq(digit(env, 1), 1, "10a2 选词")
         ctx.properties.nova_tree = tree(block("1a0", 0, 4, "like", "李克"), block("0a0", 4, 6, "uo", "说"))
         librime_commit(ctx, "李克说")
-        expect({ learnt("like", "李克") }, "10a2 原字是常用词：不退回、新词照学")
-        files(nil, row("like", "立刻", 1) .. row("like", "李克"), "10a2 立刻那一条原样")
-        eq(ctx:get_property("nova_lm_forget"), "", "10a2 不告诉 nova_lm")
+        expect({ "learned.reject like 立刻", learnt("like", "李克") }, "10a2 原字是常用词：照样退回、新词照学")
+        files(nil, row("like", "立刻", 1, true) .. row("like", "李克"), "10a2 立刻标成被退回")
+        eq(ctx:get_property("nova_lm_forget"), "立刻\n", "10a2 告诉 nova_lm 忘掉")
     end
 
     -- 10b. 选词以后按 Esc 取消：什么都不发生（规则 5）。
@@ -1395,7 +1398,7 @@ local function run()
         local ctx = start("xyyu", { tree = tree(block("1a0", 0, 4, "xyyu", "星语")) })
         librime_commit(ctx, "星语")
         expect({ learnt("xyyu", "星语") }, "14 再选已有的词")
-        files(nil, row("gvdh", "归档", 6) .. row("xyyu", "星语"), "14 移到末尾、时间刷新、清掉被退回")
+        files(nil, row("gvdh", "归档", 6) .. row("xyyu", "星语", nil, false, 2), "14 移到末尾、时间刷新、清掉被退回")
     end
 
     -- M1. 老用户迁移：第一次 init（nova_learned.txt 和它的 .bak 都不在）时把 nova_picked.txt 里的词迁进 nova_learned。

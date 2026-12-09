@@ -56,8 +56,6 @@
 -- 状态查询（state）：
 --   state.learned(code, text)  这段编码下有没有学到这个词（已经被退回的不算）。只在规则要看的时候才问，
 --                              问的先后和次数也是规则的一部分。
---   state.common(text)         是不是常用词（和 nova_sentences 的 learned_order 同一个定义，由 nova_learn 提供）。
---                              只在被换掉的原字是学到的词（learned 为真）时才问，见 rejectable。
 --
 -- 动作：表里的每项是 { op = 名字, ... }，照先后做。有几种动作的结果决定接下来做什么，后续动作挂在它下面：
 --   put_bound    { left, ltext, right, rtext }  记一条学到的边界（nova_bounds.put；两块合起来不到 3 个音节等不合格的它自己不记）
@@ -79,8 +77,8 @@
 --                          kept = false } } }
 --   policy.decide(event, state) = {          -- 问过一次 state.learned("gvdh", "鬼当")
 --     { op = "guard", actions = { { op = "learn", code = "gvdh", text = "归档" } } } }
---   （没有要退回的、没有 [ ] 动过的边界，那两组是空的，不出现。「鬼当」是学到的词时再问一次 state.common("鬼当")，
---    不是常用词就先是一组 { op = "reject", code = "gvdh", text = "鬼当" }，「归档」照样学。）
+--   （没有要退回的、没有 [ ] 动过的边界，那两组是空的，不出现。「鬼当」是学到的词时
+--    先是一组 { op = "reject", code = "gvdh", text = "鬼当" }，「归档」照样学。）
 local M = {}
 
 -- 全拼简拼的音节是「声母键 + 通配符」两个字符（nVhV），见 nova.schema.yaml 的 abbrev 规则和 nova_quanpin。
@@ -240,13 +238,12 @@ local function learn_words(event)
     return list
 end
 
--- 被换掉的原字要不要标成被退回（规则 5）：是这段编码学到的词（没被退回），又不是常用词。先问 learned，
--- 是学到的词才问 common。
+-- 被换掉的原字要不要标成被退回（规则 5）：是这段编码学到的词（没被退回）。
 local function rejectable(state, code, text)
-    return state.learned(code, text) and not state.common(text)
+    return state.learned(code, text)
 end
 
--- 普通上屏（规则 5）：用户选的块整块换过字、上屏时显示的仍是换上的字、原字是这段编码学到的词（不是常用词）时，
+-- 普通上屏（规则 5）：用户选的块整块换过字、上屏时显示的仍是换上的字、原字是这段编码学到的词时，
 -- 先把原字标成被退回。这块的新词照学（阶段 4a 收尾去掉了阶段 3 的「刚撤回了旧词，这次不学新词」：那是为了不把
 -- 替代回来的词塞进 nova_picked 反向锁死，现在被退回的词排在原首选后面，不会锁死，新词不学反而要再选一次）。
 -- 原字读不出来（""）、有简拼（编码是 ""）时不退回。同一个原字只问一次、只退回一次。

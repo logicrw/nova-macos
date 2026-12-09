@@ -9,8 +9,11 @@ nova_sentences.lua 用这个词表在解码器的词内部再切分：三字以�
 
 jieba 词典来自 https://github.com/fxsjy/jieba ，MIT 许可。
 
+人工调整：同目录的 adjust.tsv（`词<Tab>词频`，# 开头是注释）覆盖 jieba 的词频，用来压低容易出尴尬首选的词。
+
 用法：python3 scripts/jieba/make-lexicon.py <jieba 的 dict.txt> > nova-schema/nova_lexicon.txt
 """
+from pathlib import Path
 import re
 import sys
 
@@ -21,6 +24,13 @@ with open(sys.argv[1], encoding="utf-8") as f:
     for line in f:
         parts = line.split()
         if len(parts) >= 2 and HAN.match(parts[0]):
+            words[parts[0]] = int(parts[1])
+
+adjust = Path(__file__).with_name("adjust.tsv")
+if adjust.exists():
+    for line in adjust.read_text(encoding="utf-8").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and not line.startswith("#") and HAN.match(parts[0]) and parts[1].isdigit():
             words[parts[0]] = int(parts[1])
 
 out = sys.stdout

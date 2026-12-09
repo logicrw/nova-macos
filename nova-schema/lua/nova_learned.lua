@@ -4,7 +4,8 @@
 --   原首选（翻译器对这段编码给出的第一个同样长度的词）是常用词时它排第 1 位，学到的词从第 2 位起；
 --   不是常用词时学到的词排第 1 位，「被退回」的排在原首选后面。同一段编码有几个时，最近手动选的在前。
 -- 用户目录下的 nova_learned.txt，每行：
---   编码<Tab>文字<Tab>时间<Tab>被退回
+--   编码<Tab>文字<Tab>时间<Tab>被退回<Tab>次数
+-- 次数是手动选它上屏的次数（1.0.6 之前的行没有这一列，按 1 算），nova_sentences 拿它和词频比谁排第 1。
 -- 编码是不带辅助码的双拼，音节连写（lqrs），和 nova_bounds.txt 一样。时间是最近一次手动选它并上屏的时刻（os.time()，秒），
 -- 只用来排同一段编码下几个词的先后，不过期；迁过来的旧词是 0。被退回是 0 或 1：学到的词排第 1 位时，用户把它换成
 -- 别的词再上屏就标成 1（reject），再被手动选中（put）时清掉。空格上屏不改这里的任何东西。
@@ -46,13 +47,17 @@ local file = store.new({
     check_seconds = CHECK_SECONDS,
     max_entries = MAX_ENTRIES,
     parse = function(line)
-        local code, text, time, rejected = line:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([01])$")
+        local code, text, time, rejected, picks = line:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([01])\t?(%d*)$")
         if code and valid(code, text) then
-            return { code = code, text = text, time = tonumber(time), rejected = rejected == "1", key = key_of(code, text) }
+            return { code = code, text = text, time = tonumber(time), rejected = rejected == "1",
+                     picks = math.max(tonumber(picks) or 1, 1), key = key_of(code, text) }
         end
     end,
+    -- 第 5 列是手动选过的次数，只选过 1 次的不写（和旧版文件一样，降级回旧版也读得懂）。
     format = function(entry)
-        return table.concat({ entry.code, entry.text, tostring(entry.time), entry.rejected and "1" or "0" }, "\t")
+        local fields = { entry.code, entry.text, tostring(entry.time), entry.rejected and "1" or "0" }
+        if (entry.picks or 1) > 1 then fields[5] = tostring(entry.picks) end
+        return table.concat(fields, "\t")
     end,
     -- 同一个编码和文字只留最后一行。
     key = function(entry) return entry.key end,
@@ -64,7 +69,8 @@ local function reindex()
     for i, entry in ipairs(file.entries) do
         local list = by_code[entry.code]
         if not list then list = {}; by_code[entry.code] = list end
-        list[#list + 1] = { text = entry.text, time = entry.time, rejected = entry.rejected, order = i }
+        list[#list + 1] = { text = entry.text, time = entry.time, rejected = entry.rejected, picks = entry.picks or 1,
+                            order = i }
         all_set[entry.key] = true
         if not entry.rejected then active_set[entry.key] = true end
         text_set[entry.text] = true
@@ -107,7 +113,7 @@ function M.has_any()
     return count > 0
 end
 
--- 这段编码学到的词 { { text, rejected }, ... }：没被退回的在前，各自最近选的在前。没有时是 nil。不要改它。
+-- 这段编码学到的词 { { text, rejected, picks }, ... }：没被退回的在前，各自最近选的在前。没有时是 nil。不要改它。
 function M.lookup(code)
     return by_code[code]
 end
@@ -131,15 +137,20 @@ function M.generation()
     return generation
 end
 
--- 用户手动选了这个词并上屏：记下（或刷新）时间、清掉被退回，移到末尾。
+-- 用户手动选了这个词并上屏：记下（或刷新）时间、清掉被退回、次数加一，移到末尾。
 function M.put(code, text)
     if not valid(code, text) then return end
     load(true)
     undo.touch(FILE, file, reindex)
     local entries = file.entries
     local old = find(code, text)
-    if old then table.remove(entries, old) end
-    entries[#entries + 1] = { code = code, text = text, time = os.time(), rejected = false, key = key_of(code, text) }
+    local picks = 1
+    if old then
+        picks = (entries[old].picks or 1) + 1
+        table.remove(entries, old)
+    end
+    entries[#entries + 1] = { code = code, text = text, time = os.time(), rejected = false, picks = picks,
+                              key = key_of(code, text) }
     save()
 end
 
@@ -151,7 +162,8 @@ function M.reject(code, text)
     if not i or file.entries[i].rejected then return false end
     undo.touch(FILE, file, reindex)
     local entry = file.entries[i]
-    file.entries[i] = { code = entry.code, text = entry.text, time = entry.time, rejected = true, key = entry.key }
+    file.entries[i] = { code = entry.code, text = entry.text, time = entry.time, rejected = true, picks = entry.picks,
+                        key = entry.key }
     save()
     return true
 end

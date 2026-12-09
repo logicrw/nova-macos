@@ -28,8 +28,7 @@ local MAX_FUZZY_VARIANTS = 12  -- 含基础键
 local MAX_FUZZY_SYLLABLES = 3  -- 更长的词段不展开变体，控制每键查询量
 local PARTIAL_OVERVIEW_ALTS = 4  -- 末尾没打完的块先显示几个备选
 local COLUMN_ALTS = 4            -- 没有焦点时候选列最多几个备选（面板不要太高），焦点块每页 MAX_ALTS 个
--- 学到的词（nova_learned）排第几位，见 learned_order。常用词是 nova_lexicon.txt 里出现这么多次以上的多字词（前 5 万）。
-local COMMON_COUNT = 42
+-- 学到的词（nova_learned）排第几位，见 learned_order（偏好分）。
 local LEARNED_STEP = 0.001  -- 排第 2 位起的学到的词比原首选低这么多分（整句解码不选它，但它还在这一段的词里）
 
 -- 这段编码里有没有辅助码。简拼音节里的通配符是大写字母，但不是辅助码。
@@ -911,13 +910,15 @@ end
 -- 学到的词 ---------------------------------------------------------------
 -- 学到的词（nova_learned，用户明确选过的词）在查一段编码的词时并进去（words_from、span_words），整段的首选在
 -- 建树时换（apply_learned），整段输入的第 2 位起由 nova_pairs_filter 放（nova_learned_order 属性）。
--- 排第几位（对一段编码，单独打或在句子里的一个词段都一样），设原首选是翻译器对这段编码给出的第一个同样长度的候选：
---   原首选是常用词（nova_lexicon.txt 里出现 COMMON_COUNT 次以上的多字词）时它永远排第 1 位，学到的词从第 2 位起，
---   最近手动选的在前；选多少次都不升第 1 位。
---   原首选不是常用词时学到的词排第 1 位（最近手动选的在前），被退回的排在原首选后面。
+-- 排第几位（对一段编码，单独打或在句子里的一个词段都一样），设原首选是翻译器对这段编码给出的第一个同样长度的候选。
+-- 学到的词和原首选按「偏好分」比，分高的在前：
+--   原首选的分 = log10(它在 nova_lexicon.txt 的次数 + 1)；
+--   学到的词的分 = log10(它自己在词表的次数 + 1) + 手动选过的次数（nova_learned 的 picks）。
+-- 所以词频越高的原首选要选越多次才让位（生僻的选 1 次、几百次的选 2 到 3 次、「我们」这种要选 5 次以上），
+-- 分没超过原首选的学到的词排在它后面；被退回的排在最后。分一样时原首选在前，学到的词之间最近手动选的在前。
 
-local function is_common(text)
-    return text ~= nil and utf8.len(text) >= 2 and (lexicon_count(text) or 0) >= COMMON_COUNT
+local function lexicon_score(text)
+    return text and math.log((lexicon_count(text) or 0) + 1, 10) or 0
 end
 
 -- 打了辅助码的音节（比 2 个字母长），char 要在「音节 + 辅助码」的翻译器结果里（辅助码绝对优先）。查询走 raw_words 的缓存。
@@ -946,10 +947,9 @@ local function original_top(env, key, want)
     return text or nil
 end
 
--- tokens[first..last] 学到的词按位置规则排好的顺序：原首选是常用词时是「原首选、学到的、被退回的」，
--- 不是时是「学到的、原首选、被退回的」，学到的、被退回的各自最近手动选的在前（nova_learned 的 lookup）。
+-- tokens[first..last] 学到的词按偏好分排好的顺序：分超过原首选的学到的词、原首选、其余学到的词、被退回的。
 -- 这一段里打了辅助码的音节，学到的词对应的字要在「音节 + 辅助码」的翻译器结果里，不在的这个词不算。
--- 返回 { 文字... }、原首选（翻译器给不出时是 nil）、原首选是不是常用词；这一段没有学到的词时返回 nil。
+-- 返回 { 文字... }、原首选（翻译器给不出时是 nil）、原首选是不是仍排第 1 位；这一段没有学到的词时返回 nil。
 learned_order = function(env, tokens, first, last)
     local code = plain_code(tokens, first, last)
     local entries = code and learned.lookup(code)
@@ -962,13 +962,22 @@ learned_order = function(env, tokens, first, last)
             k = k + 1
         end
         if allowed then
-            local list = entry.rejected and rejected or active
-            list[#list + 1] = entry.text
+            if entry.rejected then
+                rejected[#rejected + 1] = entry.text
+            else
+                active[#active + 1] = { text = entry.text, score = lexicon_score(entry.text) + (entry.picks or 1) }
+            end
         end
     end
     if #active + #rejected == 0 then return nil end
     local orig = original_top(env, table.concat(tokens, "", first, last), last - first + 1)
-    local common = is_common(orig)
+    local orig_score = orig and lexicon_score(orig) or -math.huge
+    -- 稳定排序：分高的在前，分一样的保持最近手动选的在前。
+    for i, item in ipairs(active) do item.index = i end
+    table.sort(active, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.index < b.index
+    end)
     local order, seen = {}, {}
     local function add(text)
         if text and not seen[text] then
@@ -976,11 +985,13 @@ learned_order = function(env, tokens, first, last)
             order[#order + 1] = text
         end
     end
-    if common then add(orig) end
-    for _, text in ipairs(active) do add(text) end
+    for _, item in ipairs(active) do
+        if item.score > orig_score then add(item.text) end
+    end
     add(orig)
+    for _, item in ipairs(active) do add(item.text) end
     for _, text in ipairs(rejected) do add(text) end
-    return order, orig, common
+    return order, orig, order[1] == orig
 end
 
 -- 按解码器的分词切 tokens[first..last]，跨过边界的词在边界处截断；超长的词再细分。
@@ -1714,9 +1725,9 @@ local function apply_learned(env, blocks, tokens)
         for r = q, p, -1 do
             local first, last = blocks[p].first, blocks[r].last
             if blocks[p].pinned or last == first then break end
-            local order, _, common = learned_order(env, tokens, first, last)
+            local order, _, orig_first = learned_order(env, tokens, first, last)
             local top = order and order[1]
-            if top and not common and learned.active(plain_code(tokens, first, last), top) then
+            if top and not orig_first and learned.active(plain_code(tokens, first, last), top) then
                 local parts, frozen = {}, false
                 for k = p, r do
                     parts[#parts + 1] = blocks[k].text
@@ -2194,7 +2205,5 @@ local function fini(env)
 end
 
 -- _syllables / _variants / _words_from / _decode / _build_tree 只给离线测试用。
--- is_common 给 nova_learn：换掉学过的词时，原字是常用词就不标被退回（和 learned_order 同一个定义）。还没 init 时先读词表。
 return { init = init, func = func, fini = fini, _syllables = syllables, _variants = span_variants_for_key,
-         _words_from = words_from, _decode = decode, _build_tree = build_tree,
-         is_common = function(text) load_lexicon() return is_common(text) end }
+         _words_from = words_from, _decode = decode, _build_tree = build_tree }

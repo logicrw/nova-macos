@@ -47,18 +47,13 @@ local function eq(got, want, msg)
 end
 
 -- 状态查询：nova_learned 里有哪些词（写成「编码 文字」），哪些是常用词（写成「!文字」）；
--- 记下每次问了什么（learned 写成「编码 文字」，common 写成「common 文字」）。
+-- 记下每次问了什么（learned 写成「编码 文字」）。
 local function state(...)
-    local set, commons, asked = {}, {}, {}
-    for _, word in ipairs({ ... }) do
-        if word:sub(1, 1) == "!" then commons[word:sub(2)] = true else set[word] = true end
-    end
+    local set, asked = {}, {}
+    for _, word in ipairs({ ... }) do set[word] = true end
     return { learned = function(code, text)
         asked[#asked + 1] = code .. " " .. text
         return set[code .. " " .. text] == true
-    end, common = function(text)
-        asked[#asked + 1] = "common " .. text
-        return commons[text] == true
     end }, asked
 end
 
@@ -242,23 +237,22 @@ do
     eq(policy.decide(commit("gvdhannq", "归档按钮", { { 0, 4, "归档", "c", "鬼当" }, { 4, 8, "按钮", "c" } }), st),
         { guard(reject("gvdh", "鬼当")), guard(learn("gvdh", "归档"), learn("annq", "按钮")) },
         "R5 退回原字、新词照学，别的块照学")
-    eq(asked, { "gvdh 鬼当", "common 鬼当" }, "R5 先问是不是学到的词，是才问是不是常用词，各一次")
+    eq(asked, { "gvdh 鬼当" }, "R5 只问是不是学到的词，一次")
     eq(policy.decide(commit("gvdhannq", "归档按钮", { { 0, 4, "归档", "c", "鬼当" }, { 4, 8, "按钮" } },
         { { at = 4, prefix = "gvdhan" } }), state("gvdh 鬼当")),
         { guard(reject("gvdh", "鬼当")), guard(put("gvdh", "归档", "annq", "按钮")), guard(learn("gvdh", "归档")) },
         "R5 退回先做，再学边界、学词")
     eq(policy.decide(commit("gvdhlq", "归档刘", { { 0, 4, "归档", "c", "鬼当" }, { 4, 6, "刘", "c" } }), state("gvdh 鬼当")),
         { guard(reject("gvdh", "鬼当")), guard(learn("gvdhlq", "归档刘")) }, "R5 退回了的块在拼的词里：整串照学")
-    -- 原字是常用词（state.common，nova_sentences 的 learned_order 用的同一个定义）：不标被退回（它本来就永远排第 1 位，
-    -- 这个标记没有意义），存储里的那一条原样不动；新词照学。
-    st, asked = state("like 立刻", "!立刻")
+    -- 原字是常用词也照样退回（1.0.6 起学到的词按偏好分排，常用词不再锁第 1 位，退回标记有意义）。
+    st, asked = state("like 立刻")
     eq(policy.decide(commit("like", "李克", { { 0, 4, "李克", "c", "立刻" } }), st),
-        { guard(learn("like", "李克")) }, "R5 原字是常用词：不退回，新词照学")
-    eq(asked, { "like 立刻", "common 立刻" }, "R5 原字是常用词：问了两样")
+        { guard(reject("like", "立刻")), guard(learn("like", "李克")) }, "R5 原字是常用词：照样退回，新词照学")
+    eq(asked, { "like 立刻" }, "R5 原字是常用词：只问学到的词")
     st, asked = state("!鬼当")
     eq(policy.decide(commit("gvdhannq", "归档按钮", { { 0, 4, "归档", "c", "鬼当" }, { 4, 8, "按钮" } }), st),
         { guard(learn("gvdh", "归档")) }, "R5 原字不是学到的词：不退回")
-    eq(asked, { "gvdh 鬼当" }, "R5 原字不是学到的词：不问常用词")
+    eq(asked, { "gvdh 鬼当" }, "R5 原字不是学到的词：只问一次")
     -- 简拼没有编码，学到的词里不会有它：不问、不退回（阶段 3 是只删 picked）。
     st, asked = state("gvdh 鬼当")
     eq(policy.decide(commit("gVdhannq", "归档按钮", { { 0, 4, "归档", "c", "鬼当" }, { 4, 8, "按钮" } }), st), {},
@@ -268,7 +262,7 @@ do
     eq(policy.decide(commit("gvdhannqgvdh", "归档按钮归档",
         { { 0, 4, "归档", "c", "鬼当" }, { 4, 8, "按钮" }, { 8, 12, "归档", "c", "鬼当" } }), st),
         { guard(reject("gvdh", "鬼当")), guard(learn("gvdh", "归档")) }, "R5 同一个原字只退回一次、新词只记一次")
-    eq(asked, { "gvdh 鬼当", "common 鬼当" }, "R5 同一个原字只问一次")
+    eq(asked, { "gvdh 鬼当" }, "R5 同一个原字只问一次")
     -- 反例：原字是别的编码下学到的词，不算这段的：照常学新词。
     eq(policy.decide(commit("gvdhannq", "归档按钮", { { 0, 4, "归档", "c", "鬼当" }, { 4, 8, "按钮" } }), state("gvdx 鬼当")),
         { guard(learn("gvdh", "归档")) }, "R5 反例：别的编码下的原字不退回")
@@ -343,16 +337,16 @@ do
     st, asked = state("ubdk 首道")
     eq(policy.decide(alternative("ubdk", "收到", "首道", { { 0, 4, "首道" } }), st),
         { guard(reject("ubdk", "首道")), guard(learn("ubdk", "收到")), select("收到", {}) }, "9d 退回旧词、新词照学、select")
-    eq(asked, { "ubdk 首道", "common 首道" }, "9d 问学到的词、常用词各一次")
+    eq(asked, { "ubdk 首道" }, "9d 问学到的词一次")
     local resized = { { at = 2, prefix = "like" } }
     eq(policy.decide(alternative("like", "李克", "立刻", { { 0, 2, "李", "c" }, { 2, 4, "克" } }, resized), state("like 立刻")),
         { guard(reject("like", "立刻")), guard(learn("like", "李克")), select("李克", { guard(put("li", "李", "ke", "克")) }) },
         "9d 退回旧词、新词照学、边界跟 select 走（菜单里找不到时照树学）")
-    -- 被换掉的是常用词：不退回（存储里那一条原样不动），新词照学。
-    st, asked = state("like 立刻", "!立刻")
+    -- 被换掉的是常用词：照样退回，新词照学。
+    st, asked = state("like 立刻")
     eq(policy.decide(alternative("like", "李克", "立刻", { { 0, 4, "立刻" } }), st),
-        { guard(learn("like", "李克")), select("李克", {}) }, "9d 原字是常用词：不退回、新词照学")
-    eq(asked, { "like 立刻", "common 立刻" }, "9d 原字是常用词：问了两样")
+        { guard(reject("like", "立刻")), guard(learn("like", "李克")), select("李克", {}) }, "9d 原字是常用词：照样退回、新词照学")
+    eq(asked, { "like 立刻" }, "9d 原字是常用词：只问学到的词")
 
     -- 被换掉的词是学到的词、但字数和音节数对不上：退回之后照常 select。
     eq(policy.decide(alternative("ubdk", "收到了", "首道", { { 0, 4, "首道" } }), state("ubdk 首道")),

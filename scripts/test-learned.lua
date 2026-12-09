@@ -85,21 +85,21 @@ local function test_store()
     eq(texts(learned.lookup("lqrs")), "六榕,刘荣", "A 最近选的在前")
     tick(10)
     learned.put("lqrs", "刘荣")
-    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000020\t0" }), "A 再选一次：刷新时间、挪到末尾")
+    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000020\t0\t2" }), "A 再选一次：刷新时间、挪到末尾、次数加 1")
     eq(texts(learned.lookup("lqrs")), "刘荣,六榕", "A 再选一次排到前面")
 
     -- reject：标成被退回，位置和时间不变；被退回的排在没被退回的后面。
     tick(10)
     check(learned.reject("lqrs", "刘荣") == true, "A reject 返回 true")
-    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000020\t1" }), "A reject 只改标记")
+    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000020\t1\t2" }), "A reject 只改标记")
     eq(texts(learned.lookup("lqrs")), "六榕,刘荣!", "A 被退回的在后")
     check(learned.has("lqrs", "刘荣") and not learned.active("lqrs", "刘荣"), "A 被退回：has 是、active 不是")
     check(learned.reject("lqrs", "刘荣") == false, "A 已经被退回：再 reject 返回 false")
     check(learned.reject("lqrs", "柳荣") == false, "A 反例：没有的词 reject 返回 false")
-    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000020\t1" }), "A 没 reject 到不改文件")
+    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000020\t1\t2" }), "A 没 reject 到不改文件")
     -- 再被手动选中：清掉被退回、刷新时间、挪到末尾。
     learned.put("lqrs", "刘荣")
-    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000030\t0" }), "A 再选中清掉被退回")
+    eq(read(L), lines({ "lqrs\t六榕\t1000010\t0", "lqrs\t刘荣\t1000030\t0\t3" }), "A 再选中清掉被退回")
     eq(texts(learned.lookup("lqrs")), "刘荣,六榕", "A 再选中排回前面")
 
     -- remove：删到了返回 true。
@@ -436,12 +436,6 @@ local function test_positions()
     local learned = restart()
     remove(L)
     local sentences = require("nova_sentences")
-    -- 常用词（learned_order 的定义：nova_lexicon.txt 里 COMMON_COUNT 次以上的多字词）也给 nova_learn 用
-    -- （换掉学过的词时，常用词不标被退回）。还没 init 时自己读词表。
-    eq(table.concat({ tostring(sentences.is_common("收到")), tostring(sentences.is_common("立刻")),
-                      tostring(sentences.is_common("首道")), tostring(sentences.is_common("刘荣")),
-                      tostring(sentences.is_common("一")) }, ","),
-        "true,true,false,false,false", "D is_common：收到、立刻是，首道（30 次）、不在词表的、单字不是")
     -- 翻译器桩：编码 → { {文字, 止, quality, 类型} ... }，照顺序给。
     local DATA = {}
     local queries = 0
@@ -487,25 +481,31 @@ local function test_positions()
 
     -- 没有学到的词：照翻译器的顺序。
     eq(words("ubdk", { "ub", "dk" }, 2), "收到,受到,瘦到,守道,首道", "D 没有学到的词")
-    -- 原首选（收到）是常用词：它第 1 位，学到的首道第 2 位，分数比收到低。
+    -- 偏好分（learned_order）：原首选 log10(词频+1)，学到的词 log10(自己的词频+1) + 选过的次数。
+    -- 词表里：收到 1823、受到 11428、首道 30，守道、瘦到、六榕、刘荣没有。
+    -- 首道选 1 次：1.49 + 1 < 收到 3.26，第 2 位，分数比收到低。
     learned.put("ubdk", "首道")
     local list, scores = words("ubdk", { "ub", "dk" }, 2)
-    eq(list, "收到,首道,受到,瘦到,守道", "D 常用词第 1 位、学到的第 2 位")
+    eq(list, "收到,首道,受到,瘦到,守道", "D 分没超过原首选：学到的在第 2 位")
     check(scores["首道"] < scores["收到"], "D 第 2 位的分数比原首选低")
-    -- 选多少次都不升第 1 位；几个学到的词，最近选的在前。
+    -- 守道选 1 次（0 + 1）：也在原首选后面；学到的词之间按分排，首道（2.49）在守道（1）前面。
     tick(5)
     learned.put("ubdk", "守道")
+    eq(words("ubdk", { "ub", "dk" }, 2), "收到,首道,守道,受到,瘦到", "D 都没超过：原首选后面，按分排")
+    -- 首道再选 1 次（1.49 + 2 = 3.49 > 3.26）：升到第 1 位。
     tick(5)
     learned.put("ubdk", "首道")
-    learned.put("ubdk", "首道")
-    eq(words("ubdk", { "ub", "dk" }, 2), "收到,首道,守道,受到,瘦到", "D 选多次仍是第 2 位，最近选的在前")
+    list, scores = words("ubdk", { "ub", "dk" }, 2)
+    eq(list, "首道,收到,守道,受到,瘦到", "D 选到分超过原首选：升第 1 位")
+    check(scores["首道"] > scores["收到"], "D 第 1 位的分数比原首选高")
+    -- 守道再选 1 次（2 < 3.26）：还在原首选后面。
     tick(5)
     learned.put("ubdk", "守道")
-    eq(words("ubdk", { "ub", "dk" }, 2), "收到,守道,首道,受到,瘦到", "D 最近选的在前")
-    -- 学到的词是词表里也有的常用词（受到）：原首选照样第 1 位。
+    eq(words("ubdk", { "ub", "dk" }, 2), "首道,收到,守道,受到,瘦到", "D 分没超过的仍在原首选后面")
+    -- 学到的词自己就是高频词（受到 4.06 + 1）：选 1 次就超过收到，和首道比分高的在前。
     tick(5)
     learned.put("ubdk", "受到")
-    eq(words("ubdk", { "ub", "dk" }, 2), "收到,受到,守道,首道,瘦到", "D 学到的是常用词也只到第 2 位")
+    eq(words("ubdk", { "ub", "dk" }, 2), "受到,首道,收到,守道,瘦到", "D 学到的高频词选 1 次就上位，分高的在前")
 
     -- 原首选（六榕）不是常用词：学到的刘荣第 1 位，分数比原首选高；原首选紧跟着。
     learned.put("lqrs", "刘荣")

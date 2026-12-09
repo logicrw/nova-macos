@@ -4,12 +4,14 @@
 #   A. ] 并出来的新词（切词器）：改一次 → 单独打、放进别的句子里都直接出；重启后还在；
 #   B. 逐字选出来的新词（刘荣）：同上；原首选（六榕）不是常用词，学到的排第 1 位；换回去一次就退到后面，再选回来又排第 1 位；
 #      删词（Shift+Delete）后恢复原样；
-#   C. 撞常用词：ubdk 把「收到」换成「守道」上屏，再打首选仍是「收到」、守道第 2 位，再选 3 次仍然如此；
+#   C. 撞常用词（偏好分）：收到词频 1823（log10 ≈ 3.26），守道不在词表；选 1～3 次首选仍是「收到」、守道第 2 位，
+#      选满 4 次（0 + 4 > 3.26）守道升第 1 位；
 #   D. 辅助码筛学到的词：李克（like）学到后，liMke（李的辅助码对得上）出、liLke / likeD 对不上不出；
 #   E. 上屏后紧跟退格作废：学到的词撤掉、候选回到原样；隔了别的键不作废；
 #   F. 关掉用户词库：用户目录里不生成 nova.userdb、编好的 schema 里 enable_user_dict 是 false；自定义短语（nova_phrases.txt）
 #      照常排第 1 位；词库插件的词照常出；同一串编码空格上屏 5 次，候选前几项逐字相同、什么都不学。
-#   S. 换掉学过的词（阶段 4a 收尾）：学到过的「立刻」是常用词，换成「李克」上屏：李克一次就学到，立刻那一条原样（不标被退回）；
+#   S. 换掉学过的词：学到过的「立刻」是常用词，换成「李克」上屏：李克一次就学到，立刻标成被退回（1.0.6 起常用词不再例外）；
+#      立刻词频高，李克只选 1 次分不够，再打仍是立刻第 1 位、李克第 2 位；
 #      不是常用词的（B 里换回「六榕」）一次就学到新词。
 # 下面几个只在 GPT-2 的个人记忆和复制加分开着时跑（NOVA_REPLAY_LM_MEMORY=1），看 nova_lm/personal_memory.tsv：
 #   G. 错的不再回来：lqrsuo 解码出词表外的「刘融说」、原样空格上屏；之后（新的上文、重启）跟+lqrs+说 仍是「跟刘蓉说」，
@@ -389,8 +391,8 @@ run_case() {
   printf '%s\n' "$out" | grep -q '^DONE ' || { echo "FAIL [$name]: 回放进程没跑完"; FAILED=1; }
 }
 
-# A. ] 并出来的新词。且｜瓷器：焦点放到「且」选「切」（1），Tab 到「瓷器」按 [ 拆成「瓷」「器」、选「词」（3），
-#    回到「切」按两次 ] 并成「切词器」，空格上屏。
+# A. ] 并出来的新词。且｜瓷器：焦点放到「且」选「切」（1），焦点自动挪到「瓷器」，按 [ 拆成「瓷」「器」、选「词」（3），
+#    焦点挪到最后一块（聚焦的块不让模型改，这时显示解码器的「其」）选「器」（5），回到「切」按两次 ] 并成「切词器」，空格上屏。
 run_case A "$TMP/user-a" << 'EOF'
 reset
 keys qxciqi
@@ -399,7 +401,7 @@ reset
 keys veuiqxciqidewfti
 top before_sentence 这是切瓷器的问题
 reset
-keys qxciqi{home}{tab}1{tab}{tab}[3{home}{tab}]]{space}
+keys qxciqi{home}{tab}1[35{home}{tab}]]{space}
 commit merge_commit 切词器
 line_match learned_line nova_learned.txt ^qxciqi\t切词器\t[0-9]+\t0$
 reset
@@ -422,7 +424,7 @@ top restart_sentence 这是切词器的问题
 path_missing no_userdb nova.userdb
 EOF
 
-# B. 逐字选出来的新词。六榕：焦点放到这块、[ 拆成「六」「榕」、选「刘」（2），Tab 到第二块选「荣」（2），空格上屏。
+# B. 逐字选出来的新词。六榕：焦点放到这块、[ 拆成「六」「榕」、选「刘」（2），焦点自动挪到「榕」选「荣」（2），空格上屏。
 run_case B "$TMP/user-b" << 'EOF'
 reset
 keys lqrs
@@ -432,7 +434,7 @@ reset
 keys lqrsuo
 top before_sentence 刘融说
 reset
-keys lqrs{home}{tab}[2{tab}{tab}2{space}
+keys lqrs{home}{tab}[22{space}
 commit char_by_char_commit 刘荣
 line_match learned_line nova_learned.txt ^lqrs\t刘荣\t[0-9]+\t0$
 reset
@@ -457,7 +459,7 @@ second rejected_second 刘荣
 reset
 keys lqrs1
 commit pick_again_commit 刘荣
-line_match cleared_line nova_learned.txt ^lqrs\t刘荣\t[0-9]+\t0$
+line_match cleared_line nova_learned.txt ^lqrs\t刘荣\t[0-9]+\t0\t2$
 reset
 keys lqrs
 top pick_again_top 刘荣
@@ -476,7 +478,8 @@ top deleted_sentence 刘融说
 path_missing no_userdb nova.userdb
 EOF
 
-# C. 撞常用词：收到是常用词，选「守道」（3）上屏以后首选仍是收到，守道第 2 位；再选 3 次（这时守道是数字 1）仍然如此。
+# C. 撞常用词（偏好分）：收到词频 1823，log10 ≈ 3.26；守道不在词表，分 = 选过的次数。选「守道」（3）上屏以后首选仍是收到，
+# 守道第 2 位（这时是数字 1）；选到第 4 次分超过收到，守道升第 1 位，nova_learned 记 4 次。
 run_case C "$TMP/user-c" << 'EOF'
 reset
 keys ubdk
@@ -504,9 +507,37 @@ keys 1
 commit pick_commit_4 守道
 reset
 keys ubdk
-top top_4 收到
-second second_4 守道
-line_match learned_line nova_learned.txt ^ubdk\t守道\t[0-9]+\t0$
+top top_4 守道
+second second_4 收到
+line_match learned_line nova_learned.txt ^ubdk\t守道\t[0-9]+\t0\t4$
+path_missing no_userdb nova.userdb
+EOF
+
+# X. 尴尬首选：xyyu 原首选「性欲」（词表次数人工压到 5，scripts/jieba/adjust.tsv），「星语」不在词表。
+#    选一次星语（0 + 1 > log10(6)）就升第 1 位；放进句子里（wodexyyu）也是；换回性欲一次就退回去。
+run_case X "$TMP/user-x" << 'EOF'
+reset
+keys xyyu
+top x_before 性欲
+reset
+keys xyyu4
+commit x_pick 星语
+line_match x_learned nova_learned.txt ^xyyu\t星语\t[0-9]+\t0$
+reset
+keys xyyu
+top x_after 星语
+second x_after_second 性欲
+reset
+keys wodexyyu
+# 已知局限：句子里解码切成「我的星|欲」，学到的 xyyu 跨了块边界，套不上去，只在候选里。
+has x_sentence 我的星语
+reset
+keys xyyu1
+commit x_switch_back 性欲
+line_match x_rejected nova_learned.txt ^xyyu\t星语\t[0-9]+\t1$
+reset
+keys xyyu
+top x_back 性欲
 path_missing no_userdb nova.userdb
 EOF
 
@@ -553,7 +584,8 @@ commit kept_commit 星雨
 line_match kept_line nova_learned.txt ^xyyu\t星雨\t[0-9]+\t0$
 reset
 keys xyyu
-second kept_second 星雨
+# 原首选性欲词频只有 5（log10 ≈ 0.78），选过一次的星雨（1）就排第 1 位。
+top kept_top 星雨
 path_missing no_userdb nova.userdb
 EOF
 
@@ -631,7 +663,7 @@ prepare_user() {
   printf '%s' "$PATCH" > "$1/nova.custom.yaml"
 }
 
-# S. 换掉学过的词：like 学到过「立刻」（常用词，原首选）；选备选 1「李克」上屏：李克一次就学到，立刻那一条原样、不标被退回。
+# S. 换掉学过的词：like 学到过「立刻」（常用词，原首选）；选备选 1「李克」上屏：李克一次就学到，立刻标成被退回。
 prepare_user "$TMP/user-s"
 printf 'like\t立刻\t1\t0\n' > "$TMP/user-s/nova_learned.txt"
 run_case S "$TMP/user-s" << 'EOF'
@@ -641,7 +673,7 @@ top s_before 立刻
 keys 1
 commit s_pick 李克
 line_match s_learned nova_learned.txt ^like\t李克\t[0-9]+\t0$
-line_match s_common_untouched nova_learned.txt ^like\t立刻\t1\t0$
+line_match s_common_rejected nova_learned.txt ^like\t立刻\t1\t1$
 reset
 keys like
 top s_after 立刻
@@ -683,7 +715,7 @@ EOF
 #    词表内的词空格上屏；辅助码选出的「刘融」（lqDrsI，两块都是 x）。重启后记忆里都有（刘荣记了两次是 3）。
 run_case H "$TMP/user-h" << 'EOF'
 reset
-keys lqrs{home}{tab}[2{tab}{tab}2{space}
+keys lqrs{home}{tab}[22{space}
 commit h_tree_pick 刘荣
 keys gflqrsuo
 top h_same_context 跟刘荣说
@@ -742,7 +774,7 @@ EOF
 # K. 删词：记忆里有刘荣（重启后看文件），Shift+Delete 删掉：当场变回六榕，记忆、学到的词里都没有了，句子里不再出。
 run_case K "$TMP/user-k" << 'EOF'
 reset
-keys lqrs{home}{tab}[2{tab}{tab}2{space}
+keys lqrs{home}{tab}[22{space}
 commit k_learn 刘荣
 EOF
 run_case K-restart "$TMP/user-k" << 'EOF'
@@ -765,7 +797,7 @@ EOF
 # R. 换掉（退回）：记忆里有刘荣，打 lqrs（首选是学到的刘荣）选 1 换回六榕上屏：刘荣标成被退回、从记忆里清掉，六榕学到。
 run_case R "$TMP/user-r" << 'EOF'
 reset
-keys lqrs{home}{tab}[2{tab}{tab}2{space}
+keys lqrs{home}{tab}[22{space}
 commit r_learn 刘荣
 EOF
 run_case R-restart "$TMP/user-r" << 'EOF'
@@ -784,7 +816,7 @@ EOF
 #     nova_tree_keys 的上屏通知里做（它比 nova_lm 的上屏通知先连上），nova_lm 在同一次上屏里就清掉刘荣、写回文件。
 run_case R2 "$TMP/user-r2" << 'EOF'
 reset
-keys lqrs{home}{tab}[2{tab}{tab}2{space}
+keys lqrs{home}{tab}[22{space}
 commit r2_learn 刘荣
 EOF
 run_case R2-restart "$TMP/user-r2" << 'EOF'

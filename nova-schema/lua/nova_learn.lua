@@ -12,8 +12,7 @@
 --                     删词时看要不要重新解码
 --   result.selecting  开始走 ctx:select 了（librime 可能已经上屏）
 --   result.selected   走了 ctx:select（librime 会上屏），调用方不用再 commit_text
---   learn.state       给 nova_learn_policy 的状态查询：state.learned(code, text)，学到了、没被退回才算；
---                     state.common(text)，是不是常用词（nova_sentences 的 is_common，和它排学到的词用同一个定义）
+--   learn.state       给 nova_learn_policy 的状态查询：state.learned(code, text)，学到了、没被退回才算
 --   learn.migrate()   老用户迁移，见下面的 migrate
 -- GPT-2 插件（nova_lm_filter）自己也记用户上屏过的词（复制加分、个人记忆，见 nova-lm/nova_lm.cc）。
 -- 退回（reject）、删词（unlearn）的词同样要它忘掉：写进 ctx 属性 nova_lm_forget（每行一个词，可以攒几个），
@@ -27,20 +26,12 @@ local M = {}
 local LM_FORGET = "nova_lm_forget"
 local LM_FORGET_MAX = 4096  -- 插件没装、没人读时不让它一直长：只留最后这么多字节
 
--- 常用词的判断在 nova_sentences（词表只在那里读一份）。它不在时（别的方案）当作都不是常用词。
-local function common(text)
-    local ok, sentences = pcall(require, "nova_sentences")
-    if not ok or type(sentences) ~= "table" or not sentences.is_common then return false end
-    return sentences.is_common(text)
-end
-
 -- 已经被退回的不算：它不是这次才被换掉的（再退回一次也没有变化），换上的新词照常学。
 M.state = {
     learned = function(code, text)
         learned.refresh()
         return learned.active(code, text)
     end,
-    common = common,
 }
 
 local function forget_in_lm(env, text)
