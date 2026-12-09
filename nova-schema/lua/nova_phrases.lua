@@ -1,16 +1,12 @@
--- nova_phrases -- 日期时间和自定义短语。两种候选都以普通列表显示，不进词块树。
---
--- 日期时间：orq 日期、osj 时间、oxq 星期（和魔然相同）。这三串字母在自然码里不是音节，不会和打字冲突；
--- 由 recognizer 的 date 规则认出来，整段不走拼音解码。
+-- nova_phrases -- 自定义短语和符号插件的候选。两种候选都以普通列表显示，不进词块树。
 --
 -- 自定义短语：用户目录下的 nova_phrases.txt，每行 `文字<Tab>编码`，和 Rime 的 custom_phrase.txt 同一格式
 -- （第三列权重可有可无，这里不用）。整段输入正好等于某个编码时，短语排在第一位，后面照常是拼音的候选。
 -- 编码只能是小写字母。文件改了不用重新部署：打字时最多每 2 秒看一次文件，内容变了就重读。
 --
--- 符号表：o 加类别名，如 ofh 符号、osx 数学，和 /fh、/sx 是同一份表（punctuator/symbols）。
--- 用户把 / 设成直接上屏顿号时 /fh 进不去，所以另给一个字母的入口。o 后面除了 o、u 都不成音节，
--- 不会和打字冲突；类别名以 o、u 开头的（/oe、/ue 这几组拉丁字母）和数字的（/1）因此没有 o 的入口。
--- orq、osj、oxq 先出日期时间，后面接 /rq、/sj、/xq 的符号。obq 先出 emoji，见 EMOJI。
+-- 符号插件（type: punct）：每个插件的 symbols.yaml 里 `/分类名: [...]`，按插件设置 lead 用 o 或 / 引导，
+-- 如 ofh、/fh。日期时间（orq、osj、oxq）、符号表、表情（obq）在 1.0.6 起都是插件，本体不再内置。
+-- o 后面除了 o、u 都不成音节，不会和打字冲突；分类名以 o、u 开头的因此不收。
 
 local ok_en, english = pcall(require, "nova_english")
 if not ok_en then english = nil end
@@ -30,36 +26,6 @@ local function chinese_number(n)
     if n < 10 then return DIGITS[n] end
     local tens, ones = n // 10, n % 10
     return (tens > 1 and DIGITS[tens] or "") .. "十" .. (ones > 0 and DIGITS[ones] or "")
-end
-
-local function date_texts(code, now)
-    local t = os.date("*t", now)
-    if code == "orq" then
-        return {
-            os.date("%Y-%m-%d", now),
-            string.format("%d年%d月%d日", t.year, t.month, t.day),
-            os.date("%Y/%m/%d", now),
-            string.format("%d月%d日", t.month, t.day),
-            os.date("%Y%m%d", now),
-            digit_by_digit(t.year) .. "年" .. chinese_number(t.month) .. "月" .. chinese_number(t.day) .. "日",
-        }
-    elseif code == "osj" then
-        return {
-            os.date("%H:%M", now),
-            os.date("%H:%M:%S", now),
-            os.date("%Y-%m-%d %H:%M", now),
-            os.date("%Y-%m-%d %H:%M:%S", now),
-            string.format("%d点%02d分", t.hour, t.min),
-        }
-    elseif code == "oxq" then
-        local day = WEEKDAYS[t.wday]
-        return {
-            "星期" .. day,
-            "周" .. day,
-            string.format("%d年%d月%d日 星期%s", t.year, t.month, t.day, day),
-        }
-    end
-    return {}
 end
 
 -- { [编码] = { 文字, ... } }，同一编码按文件里的先后排。
@@ -124,46 +90,12 @@ local function load_plugin_phrases(env)
     end
 end
 
--- obq（表情）：常用 emoji 排在 /bq 原有的 ☻☺☹ 前面。先脸、再手势、心、节庆物件、花果动物，大致按使用频率。
-local EMOJI = {
-    "😂", "🤣", "😭", "😊", "😁", "😅", "😆", "😄", "😀", "😃", "🙂", "🙃", "😉", "😍", "🥰", "😘", "😚", "😋", "😜", "😝", "😛",
-    "🤪", "🤗", "🤭", "🤔", "🤨", "🧐", "😏", "😌", "😎", "🥳", "🤩", "😇", "🥺", "😢", "😥", "😓", "😔", "😞", "😟", "😕", "🙁",
-    "☹️", "😣", "😖", "😫", "😩", "😤", "😠", "😡", "🤬", "😱", "😨", "😰", "😳", "😲", "😮", "😯", "😬", "🙄", "😒", "😑", "😐",
-    "😶", "🤐", "🥱", "😴", "🤤", "😪", "🥴", "🤢", "🤮", "🤧", "😷", "🤒", "🥵", "🥶", "😈", "💀", "💩", "🤡", "👻", "🙈", "🙉",
-    "🙊", "😹", "😻", "👍", "👎", "👌", "👏", "🙏", "🤝", "💪", "👊", "✊", "✌️", "🤞", "🤟", "🤘", "🤙", "👋", "🙌", "👐", "🤲",
-    "👉", "👈", "👆", "👇", "☝️", "✋", "🫡", "🤦", "🤷", "🙋", "🙇", "💃", "🏃", "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤",
-    "🤍", "💔", "💕", "💞", "💓", "💗", "💖", "💘", "💝", "💋", "🎉", "🎊", "🎈", "🎁", "🎂", "🧧", "🏮", "🧨", "🔥", "✨", "🌟",
-    "⭐", "💯", "💥", "💦", "💤", "💰", "👀", "👑", "✅", "❌", "❗", "❓", "⚡", "☀️", "🌙", "🌈", "🌹", "🌸", "🌺", "🌻", "🌷",
-    "🍀", "🍉", "🍎", "🍓", "🍺", "🍻", "☕", "🍵", "🐶", "🐱", "🐰", "🐼", "🐷", "🐮", "🐯", "🐲", "🦋", "🀄",
-}
-
--- { ["ofh"] = { "©", "®", ... } }，取自方案的 punctuator/symbols。
-local function load_symbols(config)
-    local symbols = {}
-    local map = config:get_map("punctuator/symbols")
-    if not map then return symbols end
-    for _, key in ipairs(map:keys()) do
-        local name = key:match("^/([a-z]+)$")
-        if name and not name:match("^[ou]") then
-            local list = map:get(key):get_list()
-            local texts = {}
-            for i = 0, (list and list.size or 0) - 1 do
-                local value = list:get_value_at(i)
-                if value and value.value ~= "" then texts[#texts + 1] = value.value end
-            end
-            if #texts > 0 then symbols["o" .. name] = texts end
-        end
-    end
-    local faces = {}
-    for _, e in ipairs(EMOJI) do faces[#faces + 1] = e end
-    for _, e in ipairs(symbols["obq"] or {}) do faces[#faces + 1] = e end
-    symbols["obq"] = faces
-    return symbols
-end
-
 -- 支持动态模板占位符（供用户自定义短语和 phrase 插件自定义日期/时间/星期格式）：
 -- {{date}} (YYYY-MM-DD), {{date_cn}} (YYYY年M月D日), {{time}} (HH:MM), {{time_sec}} (HH:MM:SS),
--- {{weekday}} (星期X), {{year}}, {{month}}, {{day}}, {{timestamp}}
+-- {{weekday}} (星期X), {{year}}, {{month}}, {{day}}, {{timestamp}},
+-- {{date_slash}} (YYYY/MM/DD), {{date_compact}} (YYYYMMDD), {{date_md_cn}} (M月D日),
+-- {{date_zh}} (二〇二六年十二月九日), {{time_cn}} (H点MM分), {{weekday_short}} (周X)。
+-- 可以拼着写，如 "{{date}} {{time}}"、"{{date_cn}} {{weekday}}"。
 local function expand_template(text, now)
     if not text:find("{{", 1, true) then return text end
     local t = os.date("*t", now or os.time())
@@ -178,6 +110,12 @@ local function expand_template(text, now)
         month = string.format("%02d", t.month),
         day = string.format("%02d", t.day),
         timestamp = tostring(now or os.time()),
+        date_slash = string.format("%04d/%02d/%02d", t.year, t.month, t.day),
+        date_compact = string.format("%04d%02d%02d", t.year, t.month, t.day),
+        date_md_cn = string.format("%d月%d日", t.month, t.day),
+        date_zh = digit_by_digit(t.year) .. "年" .. chinese_number(t.month) .. "月" .. chinese_number(t.day) .. "日",
+        time_cn = string.format("%d点%02d分", t.hour, t.min),
+        weekday_short = "周" .. w,
     }
     return (text:gsub("{{([%w_]+)}}", function(k) return map[k] or ("{{" .. k .. "}}") end))
 end
@@ -187,11 +125,15 @@ local function strip_yaml_comment_safe(line)
     local quote = nil
     local bracket_depth = 0
     local prev = " "
+    local escaped = false
     for i = 1, #line do
         local c = line:sub(i, i)
         if quote then
-            if c == "\\" and i < #line then
-                out[#out + 1] = c
+            -- 双引号里 \" 不结束引号；反斜杠本身原样保留，只记一次（以前会重复成两个）。
+            if escaped then
+                escaped = false
+            elseif c == "\\" and quote == '"' then
+                escaped = true
             elseif c == quote then
                 quote = nil
             end
@@ -244,24 +186,45 @@ local function split_yaml_flow_list(inner)
     return items
 end
 
-local function load_plugin_symbols(env)
-    local ctx = env.engine and env.engine.context
+-- 插件符号表（type: punct 的 symbols.yaml）。每个插件的前导键看它自己的设置 lead：
+--   o（默认）：o 加分类名，如 ofh，和原来一样走拼音那一段；
+--   slash：/ 加分类名，如 /fh。/ 不再一按就上屏顿号，由 nova_symbol_lead 先等下一个键。
+-- 两种都存进同一张表，键分别是 "o<分类>" 和 "/<分类>"。按 nova_plugins_gen + 目录列表缓存，设置改了 gen 会变。
+local hooks_ok, hooks = pcall(require, "nova_hooks")
+local SYM = { stamp = nil, codes = {}, slash = {} }
+
+local function plugin_lead(dir, ctx)
+    if not hooks_ok or not hooks.plugin_settings then return "o" end
+    local ok, values = pcall(hooks.plugin_settings, dir, ctx)
+    if ok and type(values) == "table" and values.lead == "slash" then return "slash" end
+    return "o"
+end
+
+local function load_shared_symbols(ctx)
     local dirs = ctx and ctx:get_property("nova_punct_dirs") or ""
     local gen = ctx and ctx:get_property("nova_plugins_gen") or ""
     local stamp = gen .. "\n" .. dirs
-    if stamp == env.punct_stamp then return end
-    env.punct_stamp = stamp
-    env.plugin_symbols = {}
-    if dirs == "" then return end
+    if stamp == SYM.stamp then return SYM end
+    SYM.stamp = stamp
+    SYM.codes = {}
+    SYM.slash = {}
+    if dirs == "" then return SYM end
     for dir in dirs:gmatch("[^\r\n]+") do
         if dir ~= "" then
             local path = dir:match("[/\\]$") and dir or (dir .. "/")
+            local prefix = plugin_lead(path, ctx) == "slash" and "/" or "o"
             local f = io.open(path .. "symbols.yaml", "rb")
             if f then
                 local content = f:read("a") or ""
                 f:close()
                 content = content:gsub("^\xef\xbb\xbf", "")
                 local cur_code = nil
+                local function add(code, text)
+                    if text == "" then return end
+                    local list = SYM.codes[code]
+                    if not list then list = {}; SYM.codes[code] = list end
+                    list[#list + 1] = text
+                end
                 for raw in content:gsub("\r", ""):gmatch("[^\n]+") do
                     local line = strip_yaml_comment_safe(raw)
                     local trimmed = line:match("^%s*(.-)%s*$") or ""
@@ -275,39 +238,36 @@ local function load_plugin_symbols(env)
                                 local val = trimmed:sub(colon + 1):match("^%s*(.-)%s*$") or ""
                                 local cat = key:match("^/([a-z]+)$")
                                 if cat and #cat <= 16 and not cat:match("^[ou]") then
-                                    local code = "o" .. cat
-                                    local list = env.plugin_symbols[code]
-                                    if not list then list = {}; env.plugin_symbols[code] = list end
+                                    local code = prefix .. cat
+                                    if prefix == "/" then SYM.slash[cat] = true end
+                                    if not SYM.codes[code] then SYM.codes[code] = {} end
                                     if val == "" then
                                         cur_code = code
                                     else
                                         local inner = val:match("^%[(.*)%]$")
                                         if inner then
-                                            for _, s in ipairs(split_yaml_flow_list(inner)) do
-                                                list[#list + 1] = s
-                                            end
+                                            for _, s in ipairs(split_yaml_flow_list(inner)) do add(code, s) end
                                         else
-                                            local s = unquote_yaml(val)
-                                            if s ~= "" then list[#list + 1] = s end
+                                            add(code, unquote_yaml(val))
                                         end
                                     end
                                 end
                             end
                         elseif cur_code then
                             local item = trimmed:match("^%-%s*(.+)$")
-                            if item then
-                                local s = unquote_yaml(item)
-                                if s ~= "" then
-                                    local list = env.plugin_symbols[cur_code]
-                                    list[#list + 1] = s
-                                end
-                            end
+                            if item then add(cur_code, unquote_yaml(item)) end
                         end
                     end
                 end
             end
         end
     end
+    return SYM
+end
+
+local function load_plugin_symbols(env)
+    local ctx = env.engine and env.engine.context
+    env.plugin_symbols = load_shared_symbols(ctx).codes
 end
 
 local function init(env)
@@ -317,50 +277,66 @@ local function init(env)
     env.plugin_symbols = {}
     env.plugin_stamp = nil
     env.punct_stamp = nil
-    env.symbols = load_symbols(env.engine.schema.config)
     load_phrases(env)
     load_plugin_phrases(env)
     load_plugin_symbols(env)
 end
 
-local function func(input, seg, env)
-    if seg:has_tag("date") then
-        for _, text in ipairs(date_texts(input, os.time())) do
-            yield(Candidate("date", seg.start, seg._end, text, ""))
-        end
-        for _, text in ipairs(env.symbols[input] or {}) do
-            yield(Candidate("date", seg.start, seg._end, text, ""))
-        end
-        return
-    end
-    if not seg:has_tag("abc") then return end
-    load_phrases(env)
-    load_plugin_phrases(env)
-    load_plugin_symbols(env)
-    local symbols = env.symbols[input] or {}
-    local plugin_syms = env.plugin_symbols[input] or {}
-    -- 插件符号表凡与英文词撞码（如 /pen -> open、/k -> ok）一律让位（不论中英混输开关状态）；
-    -- 中英混输开着时，ok、on、of、os、off 这类英文词也不出内置符号表。
-    if english and english.has(input) then
-        plugin_syms = {}
-        if env.engine.context:get_option("english") and (#input == 2 or input == "off") then
-            symbols = {}
-        end
-    end
+-- 插件符号：带 {{模板}} 的（日期时间）排在静态符号前面，不看插件加载顺序。
+local function ordered_symbols(list)
+    local out = {}
+    for _, t in ipairs(list) do if t:find("{{", 1, true) then out[#out + 1] = t end end
+    for _, t in ipairs(list) do if not t:find("{{", 1, true) then out[#out + 1] = t end end
+    return out
+end
+
+local function yield_texts(lists, seg, quality)
     local now = os.time()
     local seen = {}
-    for _, texts in ipairs({ env.phrases[input] or {}, env.plugin_phrases[input] or {}, plugin_syms, symbols }) do
+    for _, texts in ipairs(lists) do
         for _, raw_text in ipairs(texts) do
             local text = expand_template(raw_text, now)
             if not seen[text] then
                 seen[text] = true
                 local cand = Candidate("nova_phrase", seg.start, seg._end, text, "")
                 -- 排在拼音整句前面：候选先比覆盖的长度，再比 quality。
-                cand.quality = 1000
+                cand.quality = quality
                 yield(cand)
             end
         end
     end
 end
 
-return { init = init, func = func }
+local function func(input, seg, env)
+    -- / 引导的插件符号：/fh 这类整段由 recognizer 标成 punct。
+    if input:sub(1, 1) == "/" and seg:has_tag("punct") then
+        load_plugin_symbols(env)
+        local list = env.plugin_symbols[input]
+        if list then yield_texts({ ordered_symbols(list) }, seg, 1000) end
+        return
+    end
+    if not seg:has_tag("abc") then return end
+    load_phrases(env)
+    load_plugin_phrases(env)
+    load_plugin_symbols(env)
+    local plugin_syms = ordered_symbols(env.plugin_symbols[input] or {})
+    -- 中英混输开着时，两个字母的英文词（ok、on、of、os）和 off 让给英文，不出 o 引导的符号；
+    -- 更长的（osx、otc）照常出符号，英文排在后面。和 1.0.5 内置符号表的规则一样。混输关着时都照常出。
+    if english and env.engine.context:get_option("english") and (#input == 2 or input == "off")
+       and english.has(input) then
+        plugin_syms = {}
+    end
+    yield_texts({ env.phrases[input] or {}, env.plugin_phrases[input] or {}, plugin_syms }, seg, 1000)
+end
+
+-- 给 nova_symbol_lead 用：当前启用的插件里选了 / 引导的分类名集合（{ fh = true, ... }），没有就是空表。
+local function slash_categories(ctx)
+    return load_shared_symbols(ctx).slash
+end
+
+-- 给 nova_quanpin 用：code 是不是某个启用的符号插件 o 引导的编码（如 orq、ofh）。全拼、别家双拼据此整段原样交过来。
+local function is_symbol_code(ctx, code)
+    return code:sub(1, 1) == "o" and load_shared_symbols(ctx).codes[code] ~= nil
+end
+
+return { init = init, func = func, slash_categories = slash_categories, is_symbol_code = is_symbol_code }

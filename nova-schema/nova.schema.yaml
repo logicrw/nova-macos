@@ -35,6 +35,9 @@ engine:
     # 沙盒化钩子插件（type: hook）：无启用插件时直接跳过。
     - lua_processor@*nova_hooks*processor
     - ascii_composer
+    # 符号插件选了 / 作前导键时，/ 先等下一个键（/fh 出符号，接不上分类就上屏顿号），见 lua/nova_symbol_lead.lua。
+    # 没有插件选 / 时不管，/ 照旧按下即上屏顿号。要在形码、全拼换码之前，/ 后面的字母先归它看。
+    - lua_processor@*nova_symbol_lead
     - lua_processor@*nova_pending_punctuation
     # 形码整句插件（type: table，如五笔 86）：只在 nova_layout_type == "table" 时接管。
     - lua_processor@*nova_table*keys
@@ -64,7 +67,7 @@ engine:
     - punct_translator
     - lua_translator@*nova_table
     - script_translator
-    # 日期时间（orq、osj、oxq）、符号表（ofh、osx）和自定义短语（用户目录下的 nova_phrases.txt）。
+    # 自定义短语（用户目录下的 nova_phrases.txt）和符号插件（日期时间 orq、符号 ofh、表情 obq，或 / 引导）。
     - lua_translator@*nova_phrases
     # 中英混输：整串是一个英文词时出这个词，见 lua/nova_english.lua。
     - lua_translator@*nova_english_tr
@@ -122,8 +125,8 @@ translator:
 key_binder:
   import_preset: default
 
-# 用 symbols 而不是 default：多了 /fh、/sx 这类符号表（打 / 加字母），
-# 用户在 symbols.custom.yaml 里对标点的改动也会生效。
+# 用 symbols 而不是 default：用户在 symbols.custom.yaml 里对标点的改动也会生效。
+# 符号表（/fh、ofh）不在这里，见符号插件（lua/nova_phrases.lua、lua/nova_symbol_lead.lua）。
 punctuator:
   import_preset: symbols
 
@@ -136,8 +139,6 @@ recognizer:
     uppercase: "^[A-Z][-_+.'0-9A-Za-z]*$"
     email: "^[A-Za-z][-_.0-9A-Za-z]*@.*$"
     url: "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$"
-    # 日期 orq、时间 osj、星期 oxq，见 lua/nova_phrases.lua。or、os、ox 在自然码里不是音节。
-    date: "^o(rq|sj|xq)$"
 
 
 # 每个词的罚项，和 log 词频同一量纲。100 句测试里 20 最好（0 时会拆成很多单字）。

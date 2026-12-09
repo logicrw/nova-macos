@@ -18,7 +18,7 @@
 --   单元：s 音节（双拼两个字母）、j 简拼音节（声母键 + V）、
 --   p 末尾没打完的音节（声母键，或按前缀猜出来的完整音节码）、
 --   g 切不成音节的字母（原样）、a 大写辅助码（原样）、d 隔音符 '（不占双拼）、
---   x 整段原样（日期 orq、符号表 ofh 这类编码）。
+--   x 整段原样（符号插件 o 引导的编码，如日期 orq、符号表 ofh）。
 -- 拼音光标可以停在任意字母前后，包括音节中间（shi 的 h、i 前面）：逐个字母移动（默认 ←/→）按拼音字母走，
 -- 按音节跳（默认 Option/Ctrl+←/→）停在单元之间，用哪组键见 nova_hotkeys。双拼光标 nova_cursor 照旧给
 -- 词块树和焦点用：停在音节中间时取这个音节的第二个编码位置，前一个编码字母仍在这个音节里，焦点就是它所在的块。
@@ -939,13 +939,23 @@ local function reset(env, ctx)
     if (ctx:get_property("nova_qp_fuzzy") or "") ~= "" then ctx:set_property("nova_qp_fuzzy", "") end
 end
 
+-- 整段原样交给符号插件的编码：启用的符号插件（type: punct）里选了 o 引导的分类，o 加分类名（orq、ofh）。
+-- 用的时候才 require：nova_phrases 经 nova_hooks 间接 require 了本模块，模块加载时互相 require 会成环。
+local function is_special(ctx, raw)
+    if raw:sub(1, 1) ~= "o" then return false end
+    local ok, phrases = pcall(require, "nova_phrases")
+    if not ok or type(phrases) ~= "table" or not phrases.is_symbol_code then return false end
+    local ok2, yes = pcall(phrases.is_symbol_code, ctx, raw)
+    return ok2 and yes == true
+end
+
 -- 把 units 换成新单元，按双拼的改动设 ctx.input。raw_cursor 是新的拼音光标（nil 表示末尾、没有焦点）。
 local function apply(env, ctx, units, raw_cursor)
     local raw = concat(units, "raw")
     -- 搜狗、微软等双拼以 o 当零声母（oj 是 an、oh 是 ang），大牛以 o 当 zh，小鹤 oz 是 ou：
     -- o 加一个字母是当前打法的合法音节时按音节出字，不抢成单字母符号表（符号用 /j 或完整类别名）。
     local valid_o_syl = #raw == 2 and #units == 1 and units[1].kind == "s"
-    if env.special[raw] and not valid_o_syl then units = { { raw = raw, code = raw, kind = "x" } } end
+    if is_special(ctx, raw) and not valid_o_syl then units = { { raw = raw, code = raw, kind = "x" } } end
     if raw == "" then
         env.units, env.code = {}, ""
         ctx:clear()
@@ -1009,23 +1019,10 @@ local function edit(env, ctx, at, removed, text, at_end)
     apply(env, ctx, new, not at_end and at + #text or nil)
 end
 
-local function load_special(config)
-    local special = { orq = true, osj = true, oxq = true }
-    local map = config:get_map("punctuator/symbols")
-    if map then
-        for _, key in ipairs(map:keys()) do
-            local name = key:match("^/([a-z]+)$")
-            if name and not name:match("^[ou]") then special["o" .. name] = true end
-        end
-    end
-    return special
-end
-
 local function init(env)
     load_table()
     local ctx = env.engine.context
     sync_algebra(ctx)
-    env.special = load_special(env.engine.schema.config)
     env.units, env.code, env.passthrough = {}, "", false
     env.update = ctx.update_notifier:connect(function(c)
         env.layout = layout_of(c)

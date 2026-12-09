@@ -199,19 +199,9 @@ do {
 do {
   let date = DateComponents(calendar: Calendar(identifier: .gregorian), year: 2026, month: 12, day: 1).date!
   equal(GuideProgress.dateTexts(date), ["2026-12-01", "2026年12月1日", "2026/12/01", "12月1日", "20261201", "二〇二六年十二月一日"],
-        "orq 的日期")
-  let p = progress(date: date)
-  let s = steps["symbols"]!
-  p.record(.commit("①"), in: s)
-  p.record(.commit("→"), in: s)
-  p.record(.commit("±"), in: s)
-  p.record(.commit("2025-12-01"), in: s)
-  expect(!p.isDone(s, s.tasks![3]), "别的日期不算")
-  p.record(.commit("2026年12月1日"), in: s)
-  expect(!p.isComplete(s), "还差表情")
-  p.record(.commit("☹️"), in: s)
-  expect(p.isComplete(s), "符号和日期都打了")
-  expect(doc.symbolSets["obq"]?.first == "😂", "obq 第一个是 😂")
+        "commit_date 认的日期写法（和日期时间插件的 orq 一致）")
+  // 1.0.6 起日期、符号、表情改成插件，引导里不再有「符号和日期」这一步。
+  expect(steps["symbols"] == nil, "没有符号和日期这一步")
 }
 
 do {
@@ -247,7 +237,7 @@ equal(GuidePlan.atLogin(doc, lastVersion: nil, layoutChosen: true, current: "1.0
 equal(GuidePlan.steps(doc, mode: .whatsNew(since: "1.0.5.4"), current: "1.0.5.5").map(\.id), ["aux", "plugins", "help"],
       "1.0.5.5 的新功能")
 equal(GuidePlan.steps(doc, mode: .full, current: "1.0.5.5").map(\.id),
-      ["layout", "sentence", "colors", "cursor", "aux", "symbols", "english", "help"], "全部（不含只在新功能里的）")
+      ["layout", "sentence", "colors", "cursor", "aux", "english", "help"], "全部（不含只在新功能里的）")
 
 // MARK: 练习框（输入法往里送字）
 

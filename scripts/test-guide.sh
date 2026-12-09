@@ -3,7 +3,6 @@
 # 不碰输入法，不发按键，不读写 ~/Library 下 Nova 的任何东西。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 -I scripts/guide-symbols.py --check
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 swiftc -O -swift-version 5 -o "$OUT/guide-tests" \

@@ -534,9 +534,7 @@ private final class NovaHelpPane: NovaSettingsPane {
       ("删掉学错的词", "焦点词上按 Shift+Delete 或 Control+K。")
     ]),
     ("快捷输入", [
-      ("日期、时间、星期", "orq、osj、oxq"),
-      ("表情", "obq"),
-      ("符号", "o 加类别名，如 ofh、osx、ojt；也可以打 /fh、/sx。"),
+      ("日期、符号、表情", "插件中心安装「日期时间」「符号大全」「表情」后，打 orq 日期、ofh 符号、obq 表情；插件设置里可改成 / 引导（/rq、/fh）。"),
       ("自定义短语", "设置 → 高级 →「自定义短语…」可直接增删（如邮箱、地址），保存后 2 秒内生效。")
     ]),
     ("辅助码", [

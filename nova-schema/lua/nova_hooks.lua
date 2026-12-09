@@ -1546,4 +1546,25 @@ M.processor = processor
 M.translator = translator
 M.filter = filter
 
+-- 供非钩子插件（如 punct 的前导键）读设置：manifest settings 默认值 + plugin_settings/<id>.tsv。
+-- dir 是插件目录（结尾带不带 / 都行），id 取目录名。返回 { key = value }，读不到就是默认值。
+function M.plugin_settings(dir, ctx)
+    if type(dir) ~= "string" or dir == "" then return {} end
+    local path = dir:match("[/\\]$") and dir or (dir .. "/")
+    local id = path:match("([^/\\]+)[/\\]$") or ""
+    local meta = parse_manifest_meta(path)
+    local values = load_PluginSettings(id, meta.specs, meta.defaults, user_root_dir(ctx))
+    -- select 只认 options 里有的值，不然回到默认值。
+    for k, spec in pairs(meta.specs) do
+        if spec.type == "select" and type(values[k]) == "string" then
+            local ok = false
+            for item in (spec.options or ""):gmatch("[^|]+") do
+                if (item:match("^([^:]*)") or item) == values[k] then ok = true; break end
+            end
+            if not ok then values[k] = meta.defaults[k] end
+        end
+    end
+    return values
+end
+
 return M
