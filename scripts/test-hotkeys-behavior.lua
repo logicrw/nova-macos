@@ -173,39 +173,9 @@ local function make_env(opts)
         return cands[(seg.selected_index or 0) + 1]
     end
 
-    local user_entries = opts.user_entries or {}
-    local deleted_entries = {}
-    local finish_calls = 0
-    local active_prefix = ""
-    local memory = {
-        finish_session = function() finish_calls = finish_calls + 1 end,
-        user_lookup = function(_, prefix)
-            active_prefix = prefix
-            return true
-        end,
-        iter_user = function()
-            local idx = 0
-            return function()
-                while idx < #user_entries do
-                    idx = idx + 1
-                    local e = user_entries[idx]
-                    if e.custom_code:sub(1, #active_prefix) == active_prefix then
-                        return e
-                    end
-                end
-            end
-        end,
-        update_userdict = function(_, entry, delta)
-            if delta < 0 then
-                deleted_entries[#deleted_entries + 1] = entry
-            end
-            return true
-        end,
-    }
-
+    -- 用户词库关掉了（阶段 4a），删词删的是 nova_learned.txt，不再有 Memory 桩。
     local env = {
         enabled = true,
-        memory = memory,
         engine = {
             context = ctx,
             commit_text = function(_, text)
@@ -215,12 +185,10 @@ local function make_env(opts)
     }
     local state = {
         committed_texts = committed_texts,
-        deleted_entries = deleted_entries,
         selected_indices = selected_indices,
         commit_calls = function() return commit_calls end,
         clear_calls = function() return clear_calls end,
         refresh_calls = function() return refresh_calls end,
-        finish_calls = function() return finish_calls end,
         seg = seg,
     }
     return env, ctx, state
@@ -309,39 +277,46 @@ do
 end
 
 -- A3. delete_word (ctrl+d): focused block and unfocused (last block)
+-- 阶段 4a：删的是学到的词（用户目录下的 nova_learned.txt），删到了才重新解码。
+local LEARNED = user_dir .. "/nova_learned.txt"
+local LEARNED_SEED = "gvdh\t归档\t5\t0\nannq\t按钮\t5\t0\n"
 do
-    local env, ctx, st = make_env({
-        input = "gvdhannq",
-        user_entries = {
-            { text = "归档", custom_code = "gv;ax dh;md " },
-            { text = "按钮", custom_code = "an;xx nq;yy " },
-        },
-    })
+    write_file(LEARNED, LEARNED_SEED)
+    local env, ctx = make_env({ input = "gvdhannq" })
     ctx:set_property("nova_tree", make_sample_tree(1))
     ctx:set_property("nova_cursor", "4")
     local rc = tree_keys.func(make_key(string.byte("d"), { ctrl = true }), env)
     check(rc == 1, string.format("tree_keys delete_word focused: expected rc=1 got=%s", tostring(rc)))
-    check(#st.deleted_entries == 1 and st.deleted_entries[1].text == "归档",
-        string.format("tree_keys delete_word focused: expected forget '归档' got count=%d text=%s",
-            #st.deleted_entries, st.deleted_entries[1] and st.deleted_entries[1].text or "nil"))
+    local left = read_file(LEARNED)
+    check(left == "annq\t按钮\t5\t0\n",
+        string.format("tree_keys delete_word focused: expected 归档 removed from nova_learned got=%q", tostring(left)))
     check(ctx:get_property("nova_flush") == "1" and ctx:get_property("nova_redecode") == "0:4:gvdhannq",
         string.format("tree_keys delete_word focused: expected redecode 0:4 got='%s'",
             tostring(ctx:get_property("nova_redecode"))))
 
     -- Unfocused: deletes last block ("按钮")
-    local env2, ctx2, st2 = make_env({
-        input = "gvdhannq",
-        user_entries = {
-            { text = "归档", custom_code = "gv;ax dh;md " },
-            { text = "按钮", custom_code = "an;xx nq;yy " },
-        },
-    })
+    write_file(LEARNED, LEARNED_SEED)
+    local env2, ctx2 = make_env({ input = "gvdhannq" })
     ctx2:set_property("nova_tree", make_sample_tree(nil))
     local rc2 = tree_keys.func(make_key(string.byte("d"), { ctrl = true }), env2)
     check(rc2 == 1, string.format("tree_keys delete_word unfocused: expected rc=1 got=%s", tostring(rc2)))
-    check(#st2.deleted_entries == 1 and st2.deleted_entries[1].text == "按钮",
-        string.format("tree_keys delete_word unfocused: expected forget '按钮' got count=%d text=%s",
-            #st2.deleted_entries, st2.deleted_entries[1] and st2.deleted_entries[1].text or "nil"))
+    left = read_file(LEARNED)
+    check(left == "gvdh\t归档\t5\t0\n",
+        string.format("tree_keys delete_word unfocused: expected 按钮 removed from nova_learned got=%q", tostring(left)))
+    check(ctx2:get_property("nova_redecode") == "4:8:gvdhannq",
+        string.format("tree_keys delete_word unfocused: expected redecode 4:8 got='%s'",
+            tostring(ctx2:get_property("nova_redecode"))))
+
+    -- 哪里都没删到（nova_learned 里没有这个词）：不重新解码。
+    write_file(LEARNED, "")
+    local env3, ctx3 = make_env({ input = "gvdhannq" })
+    ctx3:set_property("nova_tree", make_sample_tree(1))
+    ctx3:set_property("nova_cursor", "4")
+    local rc3 = tree_keys.func(make_key(string.byte("d"), { ctrl = true }), env3)
+    check(rc3 == 1 and (ctx3:get_property("nova_redecode") or "") == "" and (ctx3:get_property("nova_flush") or "") == "",
+        string.format("tree_keys delete_word nothing learned: expected no redecode got rc=%s redecode='%s'",
+            tostring(rc3), tostring(ctx3:get_property("nova_redecode"))))
+    os.remove(LEARNED)
 end
 
 -- A4. home (ctrl+a) & A5. end (ctrl+e): including round-trip while focused inside!

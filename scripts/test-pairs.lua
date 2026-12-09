@@ -207,6 +207,72 @@ local labels = 0
 for line in tree:gmatch("[^\n]+") do labels = labels + select(2, line:gsub("\t", "")) - 4 end
 check(labels == 9 and tree:find("星鱼", 1, true), "label cap 9: " .. labels)
 
+-- 5b. 学到的词（阶段 4a）：nova_sentences 写的 nova_learned_order（`输入<Tab>文字...`，按位置规则排好）里，
+-- 首选以外的照顺序放到第 2 位起（树里是第一个块的前几个备选），单字组词排在它们后面。
+local function run_learned(input, order, tree, cands)
+    ctx.properties.nova_learned_order = order
+    local out, t = run_filter(input, tree, cands)
+    ctx.properties.nova_learned_order = nil
+    return out, t
+end
+-- 原首选是常用词：它留在第 1 位，学到的从第 2 位起（最近选的在前）。
+out, tree = run_learned("ubdk", "ubdk\t收到\t首道\t守道", "0a0\t0\t4\tubdk\t收到", { "收到", "受到", "守道", "首道" })
+check(table.concat(out, ",") == "收到,首道,守道,受到", "learned #2..: " .. table.concat(out, ","))
+check(tree == "0oa0\t0\t4\tubdk\t收到\t首道\31\31" .. "4\31" .. "0\t守道\31\31" .. "4\31" .. "0", "learned tree alts: " .. tree)
+-- 学到的词排第 1 位（原首选不是常用词，nova_sentences 已经换好首选）：原首选紧跟在第 2 位，可以换回去。
+out, tree = run_learned("lqrs", "lqrs\t刘荣\t六榕", "0wa0\t0\t4\tlqrs\t刘荣", { "刘荣", "六", "六榕" })
+check(table.concat(out, ",") == "刘荣,六榕,六", "learned #1, original #2: " .. table.concat(out, ","))
+check(tree == "0woa0\t0\t4\tlqrs\t刘荣\t六榕\31\31" .. "4\31" .. "0", "learned #1 tree: " .. tree)
+-- 被退回的排在原首选后面。
+out = run_learned("lqrs", "lqrs\t六榕\t刘荣", "0a0\t0\t4\tlqrs\t六榕", { "六榕", "六", "刘荣" })
+check(table.concat(out, ",") == "六榕,刘荣,六", "rejected after original: " .. table.concat(out, ","))
+-- 单字组词排在学到的词后面；同一个词不出现两次。
+reset()
+ctx.input = ""
+type_commit(ctx, env, "xy", "星")
+type_commit(ctx, env, "yu", "鱼")
+out, tree = run_learned("xyyu", "xyyu\t行于\t星宇", "0a0\t0\t4\txyyu\t行于", { "行于", "星雨", "星宇" })
+check(table.concat(out, ",") == "行于,星宇,星鱼,星雨", "learned before pair: " .. table.concat(out, ","))
+check(tree == "0oa0\t0\t4\txyyu\t行于\t星宇\31\31" .. "4\31" .. "0\t星鱼\31\31" .. "4\31" .. "0", "learned then pair in tree: " .. tree)
+out = run_learned("xyyu", "xyyu\t行于\t星鱼", "0a0\t0\t4\txyyu\t行于", { "行于", "星雨" })
+check(table.concat(out, ",") == "行于,星鱼,星雨", "pair already learned: once: " .. table.concat(out, ","))
+-- 反例：属性是别的输入留下的（输入变了），不用。
+out, tree = run_learned("xyyu", "ubdk\t收到\t首道", "0a0\t0\t4\txyyu\t行于", { "行于", "星雨" })
+check(table.concat(out, ",") == "行于,星鱼,星雨", "stale order ignored: " .. table.concat(out, ","))
+-- 反例：只有首选自己（学到的就是首选、没有别的）：什么也不加。
+out, tree = run_learned("lqrs", "lqrs\t刘荣", "0wa0\t0\t4\tlqrs\t刘荣", { "刘荣", "六" })
+check(table.concat(out, ",") == "刘荣,六" and tree == "0wa0\t0\t4\tlqrs\t刘荣", "only the top: untouched")
+-- 反例：首选被 GPT-2 换成了列表里的另一个：列表里其余的照顺序跟在后面（不把首选换回来）。
+out = run_learned("ubdk", "ubdk\t收到\t首道", "0a0\t0\t4\tubdk\t受到", { "受到", "收到", "首道" })
+check(table.concat(out, ",") == "受到,收到,首道", "top changed upstream: " .. table.concat(out, ","))
+-- 用户选过块、有焦点时树不动，候选列表照样从第 2 位起。
+out, tree = run_learned("ubdk", "ubdk\t收到\t首道", "1a0\t0\t2\tub\t收\n0fa0\t2\t4\tdk\t到", { "收到", "受到" })
+check(tree == "1a0\t0\t2\tub\t收\n0fa0\t2\t4\tdk\t到" and table.concat(out, ",") == "收到,首道,受到",
+    "chosen tree untouched, menu still: " .. table.concat(out, ","))
+-- 不是整段的段（句子里一段）：不给。
+do
+    ctx.properties.nova_learned_order = "ubdk\t收到\t首道"
+    ctx.input = "ubdk"
+    local seg = { _start = 0, _end = 2, has_tag = function(_, t) return t == "abc" end }
+    ctx.composition = { empty = function() return false end, back = function() return seg end }
+    local got = {}
+    yield = function(c) got[#got + 1] = c.text end
+    local list = { Candidate("sentence", 0, 2, "收") }
+    filter.func({ iter = function() local i = 0; return function() i = i + 1; return list[i] end end }, env)
+    ctx.properties.nova_learned_order = nil
+    check(table.concat(got, ",") == "收", "partial segment: nothing: " .. table.concat(got, ","))
+end
+
+-- 删词（Shift+Delete）用的 remove：删掉以后马上不再给出，同一编码的另一个词补上；删不到时返回 false。
+check(pairs_store.remove("xyyu", "星鱼") == true and read_file() == "", "remove 星鱼: " .. read_file())
+out, tree = run_filter("xyyu", "0a0\t0\t4\txyyu\t行于", { "行于", "星雨" })
+check(table.concat(out, ",") == "行于,星雨" and tree == "0a0\t0\t4\txyyu\t行于", "removed pair not offered")
+check(pairs_store.remove("xyyu", "星鱼") == false, "remove again finds nothing")
+reset()
+pairs_store.put("xyyu", "星雨")
+pairs_store.put("xyyu", "星鱼")
+check(pairs_store.remove("xyyu", "星鱼") and pairs_store.lookup("xyyu") == "星雨", "remove falls back to the other text")
+
 os.remove(dir .. "/nova_pairs.txt")
 os.remove(dir)
 print("PASS " .. n .. " nova_pairs checks")

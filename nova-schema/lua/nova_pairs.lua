@@ -6,8 +6,9 @@
 --      隔多久都不算断开。
 --   3. 出现一次就记。
 --   4. 只在打全两个音节时给出（全拼 xingyu、双拼 xyyu），只打声母（全拼 xy）不给。
---   5. 排第 2 位（树里是第一个块的第一个备选，数字 1），已经排在更前面时不动；选了它以后由
---      nova_tree_keys 的 commit_alternative 写进用户词库、记进 nova_picked，和别的选过的词一样。
+--   5. 排第 2 位（树里是第一个块的第一个备选，数字 1），已经排在更前面时不动；同一段编码有学到的词时排在它们后面
+--      （见 nova_pairs_filter）。选了它以后由 nova_tree_keys 的 commit_alternative 记进学到的词（nova_learned），
+--      和别的选过的词一样。
 --   6. 虚词（了、的）不排除。
 --   7. 只记两个字：连着上屏「山」「猫」「鞋」记「山猫」「猫鞋」，不记三个字的词。
 --
@@ -15,81 +16,83 @@
 -- 给出候选的是 lua_filter@*nova_pairs_filter。
 -- 编码一律是内部的自然码（全拼和别家双拼由 nova_quanpin 换成自然码），每个音节两个小写字母，不带辅助码。
 -- 记下的词在用户目录下的 nova_pairs.txt，每行 `编码<Tab>文字`，越靠后越新，最多 MAX_ENTRIES 行。
--- 文件读写照 nova_picked：隔几秒重读，先写临时文件再改名。
+-- 文件读写用 nova_store：隔几秒重读，先写临时文件再改名。
+-- 改条目之前先记账（nova_undo）：上屏后紧跟退格时，这次上屏记下的单字组词撤销。这本账也在这里开、在这里撤：
+-- 这个文件的按键处理是第一个处理器，见 func。
+local store = require("nova_store")
+local undo = require("nova_undo")
 local M = {}
 
 local FILE = "nova_pairs.txt"
 local CHECK_SECONDS = 3
 local MAX_ENTRIES = 2000  -- 超过时丢掉最久没用的
 
-local list, by_code = {}, {}  -- list 按先后，每记一次（或选一次）移到末尾；by_code[编码] = 最新的文字
-local content, checked
+local by_code = {}  -- by_code[编码] = 最新的文字
 
 local function valid(code, text)
     return code:match("^[a-z][a-z][a-z][a-z]$") ~= nil and utf8.len(text) == 2 and not text:find("[%c]")
 end
 
-local function path()
-    return rime_api.get_user_data_dir() .. "/" .. FILE
-end
+-- file.entries 按先后，每记一次（或选一次）移到末尾。
+local file = store.new({
+    name = FILE,
+    check_seconds = CHECK_SECONDS,
+    max_entries = MAX_ENTRIES,
+    parse = function(line)
+        local code, text = line:match("^([^\t]+)\t([^\t]+)$")
+        if code and valid(code, text) then return { code = code, text = text } end
+    end,
+    format = function(entry) return entry.code .. "\t" .. entry.text end,
+    -- 同一个编码和文字只留最后一行，排在它的位置。
+    key = function(entry) return entry.code .. "\t" .. entry.text end,
+    keep = "last",
+})
 
 local function reindex()
     by_code = {}
-    for _, entry in ipairs(list) do by_code[entry.code] = entry.text end
+    for _, entry in ipairs(file.entries) do by_code[entry.code] = entry.text end
 end
 
 local function find(code, text)
-    for i, entry in ipairs(list) do
+    for i, entry in ipairs(file.entries) do
         if entry.code == code and entry.text == text then return i end
     end
     return nil
 end
 
 local function load(force)
-    local now = os.time()
-    if not force and checked and now - checked < CHECK_SECONDS then return end
-    checked = now
-    local file = io.open(path(), "r")
-    local data = file and file:read("a") or ""
-    if file then file:close() end
-    if data == content then return end
-    content = data
-    list = {}
-    for line in data:gmatch("[^\r\n]+") do
-        local code, text = line:match("^([^\t]+)\t([^\t]+)$")
-        if code and valid(code, text) then
-            local old = find(code, text)
-            if old then table.remove(list, old) end
-            list[#list + 1] = { code = code, text = text }
-        end
-    end
-    reindex()
+    if file:load(force) then reindex() end
 end
 
+-- 写不成也重建索引：超过上限丢掉的不再给出，内存里的改动照样查得到。见 nova_store 的 save。
 local function save()
-    while #list > MAX_ENTRIES do table.remove(list, 1) end
+    file:save()
     reindex()
-    local lines = {}
-    for _, entry in ipairs(list) do lines[#lines + 1] = entry.code .. "\t" .. entry.text .. "\n" end
-    local data = table.concat(lines)
-    -- 先写到旁边再改名，别的会话不会读到写了一半的文件。
-    local temp = path() .. ".tmp"
-    local file = io.open(temp, "w")
-    if not file then return end
-    file:write(data)
-    file:close()
-    if not os.rename(temp, path()) then os.remove(temp) return end
-    content = data
 end
 
 -- 记一个词（或把它移到末尾）。
 function M.put(code, text)
     if not valid(code, text) then return end
     load(true)
+    undo.touch(FILE, file, reindex)
+    local list = file.entries
     local old = find(code, text)
     if old then table.remove(list, old) end
     list[#list + 1] = { code = code, text = text }
     save()
+end
+
+-- 删掉这个词（Shift+Delete 删词用，见 nova_learn_policy 的 delete），删到了返回 true；没有时不写文件。
+-- 同一编码还有别的词时，lookup 马上换成剩下的最新一个。
+function M.remove(code, text)
+    if not valid(code, text) then return false end
+    load(true)
+    local old = find(code, text)
+    if not old then return false end
+    undo.touch(FILE, file, reindex)
+    table.remove(file.entries, old)
+    save()
+    return true
 end
 
 -- 这串编码学到的词（最新的一个），没有时返回 nil。
@@ -162,6 +165,8 @@ local function init(env)
     env.owner = next_owner
     env.committed = false
     env.commit = ctx.commit_notifier:connect(function(c)
+        -- 这个键上屏了：紧跟着的退格可以撤销这次上屏学到的东西（见 nova_undo）。要在记单字组词之前。
+        undo.committed()
         local ok, err = pcall(M.observe_commit, env.owner, c:get_commit_text(), c.input)
         if not ok then
             chain = nil
@@ -189,11 +194,24 @@ local function fini(env)
 end
 
 local kNoop = 2
+local BACKSPACE = 0xff08
 
 local function func(key, env)
     if key:release() then return kNoop end
     local ctx = env.engine.context
     local chorded = key:ctrl() or key:alt() or key:super()
+    -- 上屏后紧跟退格（不在组字）：撤销这次上屏学到的东西，退格照常交给应用删字。每个键（单按修饰键不算）
+    -- 开一本新账，这个键里的上屏、学词记在上面，见 nova_undo。
+    -- 作废了一次上屏时也告诉 GPT-2 插件（nova_lm_undo）：它撤掉这次上屏记下的复制加分、个人记忆，把这次上屏的字
+    -- 从上文末尾去掉。它在下一次处理候选时读走、清空（这个退格不在组字，插件这时不会被调到），见 nova-lm/nova_lm.cc。
+    if not (key.keycode >= MODIFIER_FIRST and key.keycode <= MODIFIER_LAST) then
+        if key.keycode == BACKSPACE and not chorded and not ctx:is_composing() then
+            local ok, result, undone = pcall(undo.undo, env.owner)
+            if not ok then log.error("nova_pairs: " .. tostring(result)) end
+            if ok and undone then ctx:set_property("nova_lm_undo", "1") end
+        end
+        undo.begin(env.owner)
+    end
     if M.key_breaks(key.keycode, ctx:is_composing(), ctx:get_option("ascii_mode"), chorded) then chain = nil end
     return kNoop
 end

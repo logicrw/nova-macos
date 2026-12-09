@@ -111,6 +111,9 @@ translator:
   dictionary: nova_wx
   prism: nova
   user_dict: nova
+  # 不用 librime 的用户词库：学到的词记在用户目录的 nova_learned.txt，由 lua/nova_sentences.lua 并进候选，
+  # 排第几位见 lua/nova_learned.lua。关掉以后上屏不再写 nova.userdb。
+  enable_user_dict: false
   contextual_suggestions: true
   max_homophones: 7
   spelling_hints: 0
