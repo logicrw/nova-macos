@@ -469,7 +469,26 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
             if name not in files:
                 errors.append(f"manifest 'files' lists '{name}' which does not exist in directory")
 
+    # 以 novaplugin.py（与 Swift / C++ 三端对拍的权威校验器）为准，补齐本 CLI 未覆盖的
+    # 类型白名单、逐类型文件格式、min_nova、Windows 保留名等检查，避免「CLI 通过、导入被拒」。
+    errors.extend(e for e in _authoritative_errors(plugin_dir, warnings) if e not in errors)
     return m, errors, warnings
+
+
+def _authoritative_errors(plugin_dir: Path, warnings: list) -> list:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import novaplugin  # noqa: E402
+    finally:
+        sys.path.pop(0)
+    quanpin = Path(__file__).resolve().parent / "nova_quanpin.txt"
+    syllables = novaplugin.load_syllables(str(quanpin)) if quanpin.is_file() else None
+    files, text, errs = novaplugin.read_folder(plugin_dir)
+    if text is None:
+        return errs + ["没有 manifest.yaml"]
+    _, e2, w2 = novaplugin.check(files, text, syllables, None, plugin_dir.name)
+    warnings.extend(w for w in w2 if w not in warnings)
+    return errs + e2
 
 
 def cmd_schema(_args) -> int:
@@ -524,6 +543,33 @@ def cmd_validate(args) -> int:
     return 0 if not errors else 1
 
 
+def _settings_defaults_lua(plugin_dir: Path) -> str:
+    """把 manifest.yaml 里 settings 的默认值转成 Lua 表字面量，供 bench 的 nova.settings 使用。"""
+    try:
+        m = parse_manifest((plugin_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "{}"
+    settings = m.get("settings") if isinstance(m, dict) else None
+    if not isinstance(settings, dict):
+        return "{}"
+    parts = []
+    for key, spec in settings.items():
+        if not isinstance(spec, dict) or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", key):
+            continue
+        kind, default = spec.get("type"), str(spec.get("default", ""))
+        if kind == "bool":
+            val = "true" if default == "true" else "false"
+        elif kind == "slider":
+            try:
+                val = repr(float(default))
+            except ValueError:
+                val = "0"
+        else:
+            val = json.dumps(default, ensure_ascii=False)
+        parts.append(f"{key} = {val}")
+    return "{" + ", ".join(parts) + "}"
+
+
 def cmd_bench(args) -> int:
     plugin_dir = Path(args.plugin_dir).resolve()
     hook_path = plugin_dir / "hook.lua"
@@ -549,16 +595,52 @@ if not f then
     error("compile error: " .. tostring(err))
 end
 
+-- 与运行时沙盒一致：只暴露安全子集，提供 nova API 的空实现，真正调用各 on_* 回调计时。
+local noop = function() end
+local settings_defaults = load("return " .. (arg[3] or "{}"))()
+local nova_stub = setmetatable({
+    settings = settings_defaults,
+    get_setting = function(k) return settings_defaults[k] end, storage = { get = noop, set = function() return true end, delete = noop, keys = function() return {} end },
+    tree = { blocks = function() return {} end, add_alts = function() return false end, clear = noop },
+    services = { register = function() return true end, unregister = noop, get = function() return {} end },
+    lookup = function() return {} end, lookup_pinyin = function() return {} end,
+    layout = function() return { id = "zrm", type = "shuangpin", input = "nihk", raw = "nihk" } end,
+    sp_to_zrm = noop, sp_initial = noop, sp_keys = function() return {} end,
+    commit_text = noop, request_idle = function() return false end,
+    is_idle = function() return false end, now_ms = function() return 0 end, random = function() return 1 end,
+    set_alt_gate = noop, alt_gate_allow = function() return true end, clear_composition = noop,
+    read_file = function() return nil, "stub" end,
+}, { __index = function() return noop end })
+local sandbox = { nova = nova_stub, math = math, string = string, table = table, utf8 = utf8,
+    ipairs = ipairs, pairs = pairs, next = next, tonumber = tonumber, tostring = tostring, type = type,
+    select = select, pcall = pcall, xpcall = xpcall, error = error, assert = assert }
+f = load(hook_source, "@" .. hook_path, "t", sandbox)
 local mod = f()
 local fn = nil
 if type(mod) == "table" and type(mod.func) == "function" then
     fn = mod.func
 elseif type(mod) == "function" then
     fn = mod
+elseif type(mod) == "table" then
+    local cands = { { text = "你好", comment = "", quality = 1, type = "sentence", start = 0, _end = 5 } }
+    local key = { keycode = 0x61, modifier = 0, release = function() return false end,
+        ctrl = function() return false end, alt = function() return false end,
+        shift = function() return false end, repr = function() return "a" end }
+    fn = function(_, env)
+        local c = env.engine.context
+        if mod.on_key then mod.on_key(key, c) end
+        if mod.on_translate then mod.on_translate(c.input, { start = 0, _end = #c.input }, c) end
+        if mod.on_filter then mod.on_filter(cands, c) end
+        if mod.on_commit then mod.on_commit("你好", c) end
+        if mod.on_idle then mod.on_idle(c) end
+    end
 end
 
 local mock_ctx = {
     input = "nihao",
+    caret_pos = 5,
+    is_composing = function() return true end,
+    get_commit_text = function() return "" end,
     get_property = function() return "" end,
     set_property = function() end,
     get_option = function() return false end,
@@ -583,8 +665,9 @@ local avg_ms = elapsed_ms / iters
 print(string.format("%.4f", avg_ms))
 """
     hook_source = hook_path.read_text(encoding="utf-8")
+    settings_lua = _settings_defaults_lua(plugin_dir)
     proc = subprocess.run(
-        ["lua", "-e", lua_harness, str(hook_path), str(args.iterations)],
+        ["lua", "-e", lua_harness, str(hook_path), str(args.iterations), settings_lua],
         input=hook_source,
         capture_output=True,
         text=True,
