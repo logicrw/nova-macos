@@ -59,6 +59,7 @@ final class PluginsCenterViewController: NSViewController,
   private let emptyStateLabel = NSTextField(wrappingLabelWithString: "")
   private let emptyRetryButton = NSButton(title: "重新加载市场", target: nil, action: nil)
   private let openPluginsDirButton = NSButton(title: "打开插件文件夹", target: nil, action: nil)
+  private let submitPluginButton = NSButton(title: "提交插件…", target: nil, action: nil)
 
   // Right Detail
   private let detailScroll = NSScrollView()
@@ -275,8 +276,16 @@ final class PluginsCenterViewController: NSViewController,
       NSWorkspace.shared.open(dir)
     }
 
+    // 投稿走 nova-plugins 的「提交插件」Issue 表单，由 GitHub Action 自动校验并开 PR（在浏览器里打开，本应用不联网提交）。
+    submitPluginButton.bezelStyle = .rounded
+    submitPluginButton.controlSize = .small
+    submitPluginButton.toolTip = "在浏览器里打开插件投稿页：填写插件包下载地址，自动校验后由维护者收录"
+    submitPluginButton.onControlAction { _ in
+      if let url = URL(string: "https://github.com/nova-ime/nova-plugins/issues/new?template=submit-plugin.yml") { NSWorkspace.shared.open(url) }
+    }
+
     let hintLabel = PluginsUI.label("支持拖入 .novaplugin 安装", font: PluginsUI.captionFont, color: .tertiaryLabelColor)
-    let bottomBar = PluginsUI.hstack([openPluginsDirButton, PluginsUI.spacer(), hintLabel], spacing: 6, alignment: .centerY)
+    let bottomBar = PluginsUI.hstack([openPluginsDirButton, submitPluginButton, PluginsUI.spacer(), hintLabel], spacing: 6, alignment: .centerY)
     bottomBar.translatesAutoresizingMaskIntoConstraints = false
 
     leftPane.addSubview(listScroll)
