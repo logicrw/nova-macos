@@ -66,6 +66,30 @@ int main(int argc, char **argv) {
   if (api->start_maintenance(true)) api->join_maintenance_thread();
   RimeSessionId s = api->create_session();
   if (!s || !api->select_schema(s, "nova")) { fprintf(stderr, "no schema\n"); return 1; }
+  // KEYLAT_PROPS="name=value;name=value": session properties set before typing (e.g. nova_sp_mixed=1).
+  if (const char *props = getenv("KEYLAT_PROPS")) {
+    std::string all = props;
+    size_t at = 0;
+    while (at <= all.size()) {
+      size_t end = all.find(';', at);
+      if (end == std::string::npos) end = all.size();
+      std::string kv = all.substr(at, end - at);
+      size_t eq = kv.find('=');
+      if (eq != std::string::npos) api->set_property(s, kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str());
+      at = end + 1;
+    }
+  }
+  // KEYLAT_OPTIONS="zrm;..." : options switched on before typing, as the front end does for the chosen layout.
+  if (const char *opts = getenv("KEYLAT_OPTIONS")) {
+    std::string all = opts;
+    size_t at = 0;
+    while (at <= all.size()) {
+      size_t end = all.find(';', at);
+      if (end == std::string::npos) end = all.size();
+      if (end > at) api->set_option(s, all.substr(at, end - at).c_str(), True);
+      at = end + 1;
+    }
+  }
   const bool wait_lm = !getenv("KEYLAT_NOLM");
   const bool spin = getenv("KEYLAT_SPIN") != nullptr;
   // KEYLAT_WARM=<ms>: untimed busy work on the calling thread right before each process_key (after the inter-key gap).
