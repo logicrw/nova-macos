@@ -392,7 +392,7 @@ run_case() {
 }
 
 # A. ] 并出来的新词。且｜瓷器：焦点放到「且」选「切」（1），焦点自动挪到「瓷器」，按 [ 拆成「瓷」「器」、选「词」（3），
-#    焦点挪到最后一块（聚焦的块不让模型改，这时显示解码器的「其」）选「器」（5），回到「切」按两次 ] 并成「切词器」，空格上屏。
+#    焦点挪到最后一块（仍是模型选的「器」），回到「切」按两次 ] 并成「切词器」，空格上屏。
 run_case A "$TMP/user-a" << 'EOF'
 reset
 keys qxciqi
@@ -401,7 +401,7 @@ reset
 keys veuiqxciqidewfti
 top before_sentence 这是切瓷器的问题
 reset
-keys qxciqi{home}{tab}1[35{home}{tab}]]{space}
+keys qxciqi{home}{tab}1[3{home}{tab}]]{space}
 commit merge_commit 切词器
 line_match learned_line nova_learned.txt ^qxciqi\t切词器\t[0-9]+\t0$
 reset
