@@ -634,7 +634,8 @@ struct NovaPluginCheck {
   private mutating func checkTable(_ data: Data) {
     let maxLenRaw = manifest["max_code_len"] ?? "4"
     let maxLen: Int
-    if let v = Int(maxLenRaw), v >= 1, v <= 6 {
+    // 与 novaplugin.py / NovaPlugins.h 一致：只接受单个数字字符 1–6（拒绝 04、+4 等写法）。
+    if maxLenRaw.utf8.count == 1, let v = Int(maxLenRaw), v >= 1, v <= 6 {
       maxLen = v
     } else {
       errors.append("max_code_len 应为 1–6 的整数，现在是 \(maxLenRaw)")
@@ -647,9 +648,9 @@ struct NovaPluginCheck {
     }
     let alphaBytes = Set(alphabet.utf8)
     let delimiter = manifest["delimiter"] ?? ";"
-    if delimiter.utf8.count != 1, let b = delimiter.utf8.first, b >= 33 && b <= 126 {
-      errors.append("delimiter 应为不在 alphabet 里的单个 ASCII 符号，现在是 \(delimiter)")
-    } else if let b = delimiter.utf8.first, delimiter.utf8.count != 1 || alphaBytes.contains(b) || b < 33 || b > 126 {
+    // 空字符串同样报错（与 Python / C++ 一致）。
+    let delimBytes = Array(delimiter.utf8)
+    if delimBytes.count != 1 || alphaBytes.contains(delimBytes[0]) || delimBytes[0] < 33 || delimBytes[0] > 126 {
       errors.append("delimiter 应为不在 alphabet 里的单个 ASCII 符号，现在是 \(delimiter)")
     }
     var count = 0
@@ -731,9 +732,11 @@ struct NovaPluginCheck {
         if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：拼音应为空格分隔的小写字母，现在是 \(parts[1])") }
         continue
       }
-      if syls.count != word.count {
+      // 按 Unicode 码点计字数（与 Python len() / C++ 一致），不按字素簇。
+      let wordLen = word.unicodeScalars.count
+      if syls.count != wordLen {
         badLines += 1
-        if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：字数（\(word.count)）和音节数（\(syls.count)）不符：\(word)") }
+        if badLines <= 5 { errors.append("words.tsv 第 \(n) 行：字数（\(wordLen)）和音节数（\(syls.count)）不符：\(word)") }
         continue
       }
       if let syllables, syls.contains(where: { syllables[String($0)] == nil }) { unknownSyl += 1 }
@@ -1348,6 +1351,7 @@ struct NovaPlugin: Identifiable, Hashable {
     case "hook": return "功能钩子"
     case "algebra": return "拼写规则"
     case "model": return "语言模型"
+    case "punct": return "符号标点"
     default: return type
     }
   }
@@ -1381,6 +1385,23 @@ enum NovaPlugins {
   }
 
   /// 列出 builtin、user 两个目录下的插件，用户的盖住同 id 的内置。只核对文件和 SHA-256，不查覆盖率。
+  /// 1.0.5.5 及更早的辅助码插件用 aux.tsv（Windows 保留设备名，装不上），1.0.6 起统一为 codes.tsv。
+  /// 升级用户目录里的旧插件、以及导入旧 .novaplugin 时，在校验前把 aux.tsv 改名为 codes.tsv，
+  /// 并把 manifest.yaml 里 files: 下的 aux.tsv 键同步改名（内容与 SHA-256 不变）。
+  static func migrateLegacyAux(files: inout [String: Data], manifestText: inout String) -> Bool {
+    guard NovaManifest.parse(manifestText).0["type"] == "aux",
+          let data = files["aux.tsv"], files["codes.tsv"] == nil else { return false }
+    files["codes.tsv"] = data
+    files["aux.tsv"] = nil
+    let lines = manifestText.components(separatedBy: "\n").map { line -> String in
+      let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+      guard trimmed.hasPrefix("aux.tsv:"), trimmed.count < line.count else { return line }
+      return String(line.prefix(line.count - trimmed.count)) + "codes.tsv:" + trimmed.dropFirst("aux.tsv:".count)
+    }
+    manifestText = lines.joined(separator: "\n")
+    return true
+  }
+
   static func scan(builtin: URL?, user: URL?, novaVersion: String = NovaPluginCheck.novaVersion) -> [NovaPlugin] {
     var byID = [String: NovaPlugin]()
     for (root, isBuiltin) in [(builtin, true), (user, false)] {
@@ -1389,8 +1410,15 @@ enum NovaPlugins {
         let dir = root.appendingPathComponent(name, isDirectory: true)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
-        let (files, text, readErrors) = readFolder(dir)
-        guard let text else { continue }
+        var (files, text, readErrors) = readFolder(dir)
+        guard var text else { continue }
+        if !isBuiltin, migrateLegacyAux(files: &files, manifestText: &text) {
+          let fm = FileManager.default
+          let oldURL = dir.appendingPathComponent("aux.tsv"), newURL = dir.appendingPathComponent("codes.tsv")
+          if (try? fm.moveItem(at: oldURL, to: newURL)) != nil {
+            try? text.write(to: dir.appendingPathComponent("manifest.yaml"), atomically: true, encoding: .utf8)
+          }
+        }
         let check = NovaPluginCheck(files: files, manifestText: text, folderName: name, syllables: nil, base: nil,
                                     novaVersion: novaVersion)
         let m = check.manifest
@@ -1521,8 +1549,9 @@ enum NovaPlugins {
       try unzip(source, to: temp)
       root = pluginRoot(temp)
     }
-    let (files, text, readErrors) = readFolder(root)
-    guard let text else { throw ImportError.invalid(readErrors + ["没有 manifest.yaml"]) }
+    var (files, text, readErrors) = readFolder(root)
+    guard var text else { throw ImportError.invalid(readErrors + ["没有 manifest.yaml"]) }
+    _ = migrateLegacyAux(files: &files, manifestText: &text)
     let check = NovaPluginCheck(files: files, manifestText: text, syllables: syllables,
                                 base: (NovaManifest.parse(text).0["type"] == "aux") ? base() : nil, novaVersion: novaVersion)
     var problems = readErrors + check.errors
