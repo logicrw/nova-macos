@@ -4676,7 +4676,11 @@ class NovaLmFilter : public rime::Filter {
       const bool is_tail = (&blk == &blocks.back() && typo_lines.empty());
       const bool real_to_scatter = cur.size() >= 2 && !m.lexicon.empty() &&
                                    m.lexicon.count(cur) > 0 && m.lexicon.count(target) == 0;
-      const bool tail_real_word_guard = is_tail && real_to_scatter;
+      // The guard exists for character-level beams, which can stitch out-of-lexicon scatters (鬼当) before the right
+      // context is typed. The bpe_v3 winner comes from a word-level search with lexicon jumps, so it is trusted at the
+      // tail too: on nova-eval eval1 the guard only cost Large/Ultra 1-2% (句末「资料时」 kept as 「资料室」), and the
+      // 把+gvdh / gvdhrfkj / tlih cases give the same results with or without it.
+      const bool tail_real_word_guard = is_tail && real_to_scatter && !has_bpe_map;
       // Non-tail real lexicon words (e.g. 任意) may still be overwritten by out-of-lexicon scatter
       // when right context overwhelmingly demands it (e.g. 把鬼当人看), or when full-sentence MAP has verified right context.
       const bool mid_scatter_guard = !is_tail && real_to_scatter &&

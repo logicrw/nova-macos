@@ -14,7 +14,8 @@ T=$(mktemp -d -t nova-keylat); trap 'rm -rf "$T"' EXIT
 clang++ -std=c++17 -O2 "$ROOT/scripts/bench/keylat.cc" -I"$ROOT" -L"$FW" -lrime.1 -Wl,-rpath,"$FW" -o "$T/keylat"
 mkdir -p "$T/user"
 { echo "patch:"; echo "  nova_lm/debug: true"
-  [ "$MODEL" != "default" ] && echo "  nova_lm/model: \"$(cd "$(dirname "$MODEL")" && pwd)/$(basename "$MODEL")\""; } > "$T/user/nova.custom.yaml"
+  [ "$MODEL" != "default" ] && echo "  nova_lm/model: \"$(cd "$(dirname "$MODEL")" && pwd)/$(basename "$MODEL")\""
+  IFS=';' read -ra extra <<< "${NOVA_BENCH_PATCH:-}"; for kv in "${extra[@]}"; do [ -n "$kv" ] && echo "  $kv"; done; true; } > "$T/user/nova.custom.yaml"
 "$T/keylat" "$SS" "$T/user" "$ROOT/scripts/bench/keylat-rows.tsv" "$ROWS" "$INTER" commit "$T/out.tsv" 2> "$T/err.log" \
   || { cat "$T/err.log"; exit 1; }
 python3 - "$T/out.tsv" "$MODEL" <<'PY'
