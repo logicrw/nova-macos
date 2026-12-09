@@ -26,7 +26,7 @@
 -- 沙盒与红线强制：
 --   - 仅暴露安全标准库副本、只读 nova 表与受限 ctx 代理，禁止 os/io/package/debug/require/_G 及直接改写 ctx.input/set_property/clear。
 --   - on_filter 存在 nova_tree 时严禁篡改 cands[1] 首选整句；空树改写需声明 capabilities: override_empty_tree。
---   - nova.tree.add_alts：输入含辅助码（大写或反引号）或任一词块带 x / t 标记时一律拒绝；备选文字与编码去掉控制字符，位置越界即丢弃。
+--   - nova.tree.add_alts：输入含辅助码（去掉简拼占位符 V 后仍有大写，或含反引号）或任一词块带 x / t 标记时一律拒绝；备选文字与编码去掉控制字符，位置越界即丢弃。
 --   - nova.services 只能共享纯数据（深拷贝，拒绝函数），防止跨插件借用能力与配额。
 --   - 按 manifest.yaml 的 priority 降序（同级保持原序）执行；检测按键/服务冲突并记录在 M._conflicts()。
 --   - 每次调用受 debug.sethook 指令数上限（50,000）与 pcall 保护；超时或报错则记日志并在本代内禁用。
@@ -669,7 +669,8 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     -- 红线（AGENTS.md 一.1.3）由沙盒强制：输入里有辅助码（大写字母或反引号），
     -- 或任一词块带 x（辅助码筛字）/ t（打错键尾块）标记时，一律不挂备选。
     local input = c.input or ""
-    if input:find("%u") or input:find("`", 1, true) then return false end
+    -- 全拼下 ctx.input 是转换后的自然码串，V 是简拼占位符而非辅助码，先去掉再判大写（同 AGENTS.md 一.1.3）。
+    if input:gsub("V", ""):find("%u") or input:find("`", 1, true) then return false end
     local lines = split_str(raw, "\n")
     for _, ln in ipairs(lines) do
         local fl = ln:match("^([^\t]*)") or ""

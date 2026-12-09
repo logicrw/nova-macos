@@ -937,6 +937,13 @@ do
     hooks.filter.func(stream({ Candidate("sentence", 0, 5, "你号") }), env)
     check((ctx:get_property("nova_tree") or ""):find("伪", 1, true) == nil, "add_alts refused while aux code typed")
 
+    -- 全拼简拼占位符 V 不算辅助码：add_alts 照常工作
+    ctx.input = "niVhk"
+    ctx:set_property("nova_tree", "0a0\t0\t5\tniVhk\t你号\31")
+    ctx:set_property("nova_plugins_gen", "guard_v")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 5, "你号") }), env)
+    check((ctx:get_property("nova_tree") or ""):find("伪", 1, true) ~= nil, "add_alts allowed with quanpin V placeholder")
+
     -- 词块树含 x / t 标记：add_alts 一律拒绝
     for _, fl in ipairs({ "0xa0", "0ta0" }) do
         ctx.input = "nihzwo"

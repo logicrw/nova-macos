@@ -600,17 +600,17 @@ local noop = function() end
 local settings_defaults = load("return " .. (arg[3] or "{}"))()
 local nova_stub = setmetatable({
     settings = settings_defaults,
-    get_setting = function(k) return settings_defaults[k] end, storage = { get = noop, set = function() return true end, delete = noop, keys = function() return {} end },
+    get_setting = function(k) return settings_defaults[k] end, storage = { get = noop, set = function() return true end, all = function() return {} end },
     tree = { blocks = function() return {} end, add_alts = function() return false end, clear = noop },
     services = { register = function() return true end, unregister = noop, get = function() return {} end },
     lookup = function() return {} end, lookup_pinyin = function() return {} end,
-    layout = function() return { id = "zrm", type = "shuangpin", input = "nihk", raw = "nihk" } end,
+    layout = function() return { id = "zrm", is_quanpin = false, is_table = false, is_shuangpin = true, raw = "nihk", input = "nihk", focused = false } end,
     sp_to_zrm = noop, sp_initial = noop, sp_keys = function() return {} end,
     commit_text = noop, request_idle = function() return false end,
     is_idle = function() return false end, now_ms = function() return 0 end, random = function() return 1 end,
     set_alt_gate = noop, alt_gate_allow = function() return true end, clear_composition = noop,
     read_file = function() return nil, "stub" end,
-}, { __index = function() return noop end })
+}, { __index = function(_, k) error("nova." .. tostring(k) .. " 不存在（与运行时一致：调用不存在的 API 会报错并停用插件）", 2) end })
 local sandbox = { nova = nova_stub, math = math, string = string, table = table, utf8 = utf8,
     ipairs = ipairs, pairs = pairs, next = next, tonumber = tonumber, tostring = tostring, type = type,
     select = select, pcall = pcall, xpcall = xpcall, error = error, assert = assert }
