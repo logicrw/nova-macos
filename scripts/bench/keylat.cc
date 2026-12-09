@@ -1,6 +1,8 @@
 // Per-key latency probe: times what the host waits for on each key
 // (process_key, then get_commit + get_status + get_context as SquirrelInputController.rimeUpdate does).
-// Usage: keylat <shared_dir> <user_dir> <eval.tsv> <max_rows> <inter_key_ms> <end: commit|clear|esc|bs> <out.tsv> [cand_out.tsv]
+// Usage: keylat <shared_dir> <user_dir> <eval.tsv> <max_rows> <inter_key_ms> <end: commit|clear|esc|bs|space> <out.tsv> [cand_out.tsv]
+// KEYLAT_SOAK=1: long-uptime soak. No per-row model reset or injected context (context grows from what is committed),
+// and the eval file is replayed from the top again until max_rows rows have been typed.
 // Reads only the zrm and context columns of the eval file.
 #include <chrono>
 #include <cstdio>
@@ -84,14 +86,23 @@ int main(int argc, char **argv) {
   fprintf(endf, "row\tnkeys\tend_ms\tend_max_key_ms\tfootprint_mb\n");
   fprintf(out, "row\tkidx\tnkeys\tpk\tcommit\tstatus\tctx\tlm\tpull\n");
   int rows = 0;
-  while (rows < max_rows && fgets(line, sizeof line, in)) {
+  const bool soak = getenv("KEYLAT_SOAK") != nullptr;
+  while (rows < max_rows) {
+    if (!fgets(line, sizeof line, in)) {
+      if (!soak) break;
+      rewind(in);
+      if (!fgets(line, sizeof line, in)) break;  // header
+      continue;
+    }
     line[strcspn(line, "\r\n")] = 0;
     if (!*line) continue;
     int n = split_tab(line, fld, 16);
     if (n < nh) continue;
     ++rows;
-    api->set_property(s, "nova_lm_reset", "1");
-    api->set_property(s, "nova_lm_surrounding", tail_utf8(fld[c_ctx], 200).c_str());
+    if (!soak) {
+      api->set_property(s, "nova_lm_reset", "1");
+      api->set_property(s, "nova_lm_surrounding", tail_utf8(fld[c_ctx], 200).c_str());
+    }
     int nkeys = (int)strlen(fld[c_keys]), kidx = 0;
     for (const char *c = fld[c_keys]; *c; ++c, ++kidx) {
       if (kidx > 0 && inter > 0) {
@@ -135,6 +146,7 @@ int main(int argc, char **argv) {
       double d = ms(a, clk::now()); end_ms += d; if (d > end_max) end_max = d;
     };
     if (end == "commit") timed([&] { api->commit_composition(s); });
+    else if (end == "space") timed([&] { api->process_key(s, ' ', 0); });
     else if (end == "esc") timed([&] { api->process_key(s, 0xff1b, 0); });
     else if (end == "bs") { for (int i = 0; i < nkeys + 2; ++i) timed([&] { api->process_key(s, 0xff08, 0); }); }
     api->clear_composition(s);
