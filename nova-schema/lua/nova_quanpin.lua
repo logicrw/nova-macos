@@ -375,9 +375,18 @@ local function load_table()
 end
 
 -- 现在要转码的输入方式："quanpin"、别家双拼插件的 id，或者 nil（自然码、形码、读不到的插件，这里不管）。见 nova_layout。
+-- 双拼简拼混输：键位插件 keys.yaml 写了 sp_mixed: true（市场插件「双拼简拼混输」）时打开。
+-- 属性 nova_sp_mixed=1 也能打开，只给测试用。
+local function sp_mixed(ctx)
+    return ctx:get_property("nova_sp_mixed") == "1" or hotkeys.sp_mixed(ctx)
+end
+
 local function layout_of(ctx)
     local r = layouts.resolve(ctx)
-    return r.transcoded and r.id or nil
+    if r.transcoded then return r.id end
+    -- 双拼简拼混输（nova_sp_mixed）：自然码也要滑动切分，原样走这里（自然码的转码就是原样）。
+    if r.native and sp_mixed(ctx) and load_shuangpin(r.id, ctx:get_property("nova_plugins_gen") or "") then return r.id end
+    return nil
 end
 
 -- 别家双拼的一串键切成单元：每两个键一个音节，末尾单独一个键是没打完的音节。
@@ -407,6 +416,59 @@ local function sp_segment(text, layout, abbrev)
         end
     end
     return out
+end
+
+-- 双拼简拼混输（nova_sp_mixed）：
+-- 滑动切分：从左往右，两个键是合法音节就取这个音节，否则这一个键当声母（声母键 + V，和全拼的简拼一样；
+-- a/e/o 这类零声母键按这个键最常见音节的首字母）。整串按两两对齐本来就全是合法音节时，结果和对齐切分一样，
+-- 只有对不齐的输入才会出现简拼。末尾单独一个键：前一个单元是简拼时也当简拼，否则照旧是没打完的音节。
+local function sp_initial_code(layout, ch)
+    local ini = T.sp_initial[layout][ch]
+    if ini then return ini end
+    if ch:match("[aeo]") then return T.sp_first[layout][ch] end
+end
+
+local function sp_slide(text, layout, after_abbr)
+    local sp, first, out = T.sp[layout], T.sp_first[layout], {}
+    local i = 1
+    while i <= #text do
+        local pair = text:sub(i, i + 1)
+        local syllable = #pair == 2 and sp[pair]
+        local ch = text:sub(i, i)
+        local prev_j = (#out > 0 and out[#out].kind == "j") or (#out == 0 and after_abbr)
+        local ini = sp_initial_code(layout, ch)
+        if syllable then
+            out[#out + 1] = { raw = pair, code = T.code[syllable], kind = "s", syl = syllable }
+            i = i + 2
+        elseif i == #text and not prev_j and first[ch] then
+            out[#out + 1] = { raw = ch, code = first[ch], kind = "p" }
+            i = i + 1
+        elseif ini then
+            out[#out + 1] = { raw = ch, code = ini .. WILDCARD, kind = "j" }
+            i = i + 1
+        else
+            out[#out + 1] = { raw = ch, code = ch == ";" and "" or ch, kind = "g" }
+            i = i + 1
+        end
+    end
+    return out
+end
+
+-- 纯简拼：按两键对齐一个完整音节都切不出（偶数长度），而且每一对两个键都按声母读时能对上一个两字的词，
+-- 就全按声母（avwm 是 av|wm，都不是音节，「按照」「我们」都有，出 a'v'w'm；小鹤 vw 虽然是 zhei，但跨在两对中间，
+-- 不算）。qkwm 的 qk 是音节，照滑动切分出 qk'w'm「请我们」。整词由 lookup(code, chars) 判定（不算拼出来的整句）。
+local function sp_pure(text, layout, units, lookup)
+    if not lookup or #text < 2 or #text > 8 or #text % 2 == 1 then return units end
+    local sp, all = T.sp[layout], {}
+    for i = 1, #text, 2 do
+        if sp[text:sub(i, i + 1)] then return units end
+        local a = sp_initial_code(layout, text:sub(i, i))
+        local b = sp_initial_code(layout, text:sub(i + 1, i + 1))
+        if not a or not b or not lookup(a .. WILDCARD .. b .. WILDCARD, 2) then return units end
+        all[#all + 1] = { raw = text:sub(i, i), code = a .. WILDCARD, kind = "j" }
+        all[#all + 1] = { raw = text:sub(i + 1, i + 1), code = b .. WILDCARD, kind = "j" }
+    end
+    return all
 end
 
 -- 音节 b 跟在 a 后面的分数。a 为 "" 时只看 b 自己的词频。
@@ -554,14 +616,17 @@ local function segment(text, prev, after_abbr, fuzzy, partial, at_start)
 end
 
 -- 一段原始字母（可能夹着大写和 '）切成单元。prev、after_abbr、at_start 同上。
-local function tokenize(raw, prev, after_abbr, layout, fuzzy, partial, at_start, abbrev)
+local function tokenize(raw, prev, after_abbr, layout, fuzzy, partial, at_start, abbrev, slide, lookup)
     local sp = layout and layout ~= "quanpin"
     local out, pos = {}, 1
     while pos <= #raw do
         local run = raw:match(sp and "^[%l;]+" or "^%l+", pos)
         if run then
             -- 后面紧跟大写（辅助码）时不当简拼：辅助码只跟在完整音节后面。
-            local units = sp and sp_segment(run, layout, abbrev and not raw:sub(pos + #run, pos + #run):match("%u"))
+            local aux_next = raw:sub(pos + #run, pos + #run):match("%u")
+            local units = sp and (slide and not aux_next
+                    and sp_pure(run, layout, sp_slide(run, layout, after_abbr and pos == 1), lookup)
+                    or sp_segment(run, layout, abbrev and not aux_next))
                 or segment(run, prev, after_abbr, fuzzy, partial, at_start and pos == 1)
             for _, unit in ipairs(units) do out[#out + 1] = unit end
             pos = pos + #run
@@ -921,6 +986,9 @@ local function edit(env, ctx, at, removed, text, at_end)
     local lo, hi
     if at_end then lo, hi = math.max(1, math.min(#units - WINDOW + 1, j - 1)), #units
     else lo, hi = math.max(1, j - 1), math.min(#units, last + 2) end
+    -- 双拼简拼混输：配对会整体错位，纯简拼还要看整段，从头到尾重切。
+    local slide = env.layout ~= "quanpin" and sp_mixed(ctx)
+    if slide then lo, hi = 1, #units end
     local start = lo <= #units and sp[lo][1] or at
     local window = concat(units, "raw", lo, hi)
     window = window:sub(1, at - start) .. text .. window:sub(at - start + removed + 1)
@@ -932,14 +1000,52 @@ local function edit(env, ctx, at, removed, text, at_end)
     end
     local new = {}
     for i = 1, lo - 1 do new[#new + 1] = units[i] end
-    for _, unit in ipairs(tokenize(window, prev, after_abbr, env.layout, env.fuzzy, false, lo == 1, false)) do new[#new + 1] = unit end
+    for _, unit in ipairs(tokenize(window, prev, after_abbr, env.layout, env.fuzzy, false, lo == 1, false,
+            slide, slide and env.word_lookup)) do new[#new + 1] = unit end
     for i = hi + 1, #units do new[#new + 1] = units[i] end
     -- 光标留在改动处的拼音位置，可以在音节中间。
     apply(env, ctx, new, not at_end and at + #text or nil)
 end
 
+-- 纯简拼判定用的查词：code（自然码，简拼写成声母键 + V）在主词典里有没有恰好 chars 个字、盖住整串的词。
+-- 用一个独立的 script_translator 实例（和 nova_hooks 的 nova.lookup 一样），结果按编码缓存。
+local LOOKUP_CACHE_MAX = 512
+local function make_word_lookup(env)
+    local tr, cache, size = nil, {}, 0
+    return function(code, chars)
+        local key = code .. "#" .. chars
+        local hit = cache[key]
+        if hit ~= nil then return hit end
+        if tr == nil then
+            local ok, t = pcall(Component.Translator, env.engine, "", "script_translator@translator")
+            tr = ok and t or false
+        end
+        hit = false
+        if tr then
+            local seg = Segment(0, #code)
+            seg.tags = Set { "abc" }
+            local ok, translation = pcall(function() return tr:query(code, seg) end)
+            if ok and translation then
+                local n = 0
+                for cand in translation:iter() do
+                    n = n + 1
+                    if cand._end == #code and cand.type ~= "sentence" and utf8.len(cand.text) == chars then
+                        hit = true
+                        break
+                    end
+                    if n >= 8 then break end
+                end
+            end
+        end
+        if size >= LOOKUP_CACHE_MAX then cache, size = {}, 0 end
+        cache[key], size = hit, size + 1
+        return hit
+    end
+end
+
 local function init(env)
     load_table()
+    env.word_lookup = make_word_lookup(env)
     local ctx = env.engine.context
     sync_algebra(ctx)
     env.units, env.code, env.passthrough = {}, "", false

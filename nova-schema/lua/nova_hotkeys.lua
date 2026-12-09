@@ -187,6 +187,8 @@ local plugin_binding_owners = {}
 local conflicts = {}
 -- 键位插件 keys.yaml 里写了 pending_punctuation: true 时打开标点暂存（nova_pending_punctuation.lua）。
 local pending_punctuation = false
+-- 写了 sp_mixed: true 时打开双拼简拼混输（nova_quanpin.lua 的滑动切分与纯简拼）。
+local sp_mixed = false
 
 local function plugin_id_from_dir(dir)
     local trimmed = dir:gsub("[/\\]+$", "")
@@ -258,6 +260,9 @@ local function load_keys_yaml(path, owner_id)
                             if k == "pending_punctuation" and v == "true" then
                                 pending_punctuation = true
                             end
+                            if k == "sp_mixed" and v == "true" then
+                                sp_mixed = true
+                            end
                             if PRESET_SET[k] and PRESET_SET[k][v] then
                                 if plugin_preset_owners[k] and plugin_preset_owners[k] ~= owner_id then
                                     conflicts[#conflicts + 1] = {
@@ -318,6 +323,7 @@ local function sync(ctx)
     plugin_binding_owners = {}
     conflicts = {}
     pending_punctuation = false
+    sp_mixed = false
     if dirs == "" then return end
     for dir in dirs:gmatch("[^\r\n]+") do
         if dir ~= "" then
@@ -384,8 +390,14 @@ local function punctuation_pending(ctx)
     return pending_punctuation
 end
 
+local function mixed_shuangpin(ctx)
+    sync(ctx)
+    return sp_mixed
+end
+
 return {
     action = action,
     pending_punctuation = punctuation_pending,
+    sp_mixed = mixed_shuangpin,
     _conflicts = function() return conflicts end,
 }
