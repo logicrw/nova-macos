@@ -1285,15 +1285,21 @@ end
 -- 开关 last_alts（默认关，issue #33）：最后一个词的备选，写进 nova_last_alts，由 nova_last_alts.lua 在
 -- nova_lm_filter、nova_pairs_filter 之后放进树。GPT-2 会重选文字、合并人名，最后一块的范围不一定是这里的，
 -- 所以从末尾往前 MAX_WORD_SYLLABLES 个起点各算一份（人名可以有四个字）。格式：首行是输入，之后每行 `起:止\t备选\t备选…`，
--- 备选的写法和树里的一样（文字、比例、止）。这里自己的最后一块排除它的文字，其余的不排除，由那边去掉。
+-- 备选的写法和树里的一样（文字、比例、止）。自己的最后一块先把原首选放在最前，再排除它算满备选：
+-- 未重选时由那边去掉（不缩水），GPT-2 重选换字且未标橙时原首选仍在备选首位，不会从第一页消失。
 local function last_alts_property(env, tokens, offsets, blocks)
     local lines = { env.engine.context.input }
     local own = blocks[#blocks]
     local stop = offsets[#tokens] + #tokens[#tokens]
     for first = math.max(1, #tokens - MAX_WORD_SYLLABLES + 1), #tokens do
         local block = { first = first, last = #tokens, text = "" }
-        if own and own.first == first and own.last == #tokens then block.text = own.text end
         local fields = { offsets[first] .. ":" .. stop }
+        if own and own.first == first and own.last == #tokens then
+            block.text = own.text
+            if own.text and own.text ~= "" then
+                fields[#fields + 1] = field(own.text, own.share, stop)
+            end
+        end
         for _, alt in ipairs(alternatives(env, tokens, offsets, block)) do
             fields[#fields + 1] = field(alt.text, alt.share, alt.to)
         end
@@ -1706,6 +1712,6 @@ local function fini(env)
     if env.commit then env.commit:disconnect() end
 end
 
--- _syllables / _variants / _words_from / _decode / _build_tree 只给离线测试用。
+-- _syllables / _variants / _words_from / _decode / _build_tree / _last_alts 只给离线测试用。
 return { init = init, func = func, fini = fini, _syllables = syllables, _variants = span_variants_for_key,
-         _words_from = words_from, _decode = decode, _build_tree = build_tree }
+         _words_from = words_from, _decode = decode, _build_tree = build_tree, _last_alts = last_alts_property }

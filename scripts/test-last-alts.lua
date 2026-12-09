@@ -40,4 +40,65 @@ assert(m._apply(base, prop("vsgojw", list), input) == nil)
 assert(m._apply(tree("0a0\t0\t2\tvs\t中\31", "0a0\t2\t8\tgojwrf\t国家人\31"), p, input) == nil)
 assert(m._apply(base, "", input) == nil)
 
+-- 5. GPT-2 重选最后一块且未标橙时，解码器原首选仍留在 nova_last_alts 首位，不会被上下游两次排除而消失；
+--    未重选时被 nova_last_alts 去重，原有备选数不缩水。
+local sentences = require("nova_sentences")
+local fake_dict = {
+    xp = { { "写", 2, 100 }, { "些", 2, 80 }, { "谢", 2, 70 }, { "协", 2, 60 }, { "鞋", 2, 50 }, { "械", 2, 40 } },
+    uvpy = {
+        { "水平", 4, 100 }, { "水瓶", 4, 80 }, { "水萍", 4, 60 }, { "水坪", 4, 50 }, { "水屏", 4, 40 }, { "谁平", 4, 30 },
+        { "谁", 2, 90 },
+    },
+    py = { { "平", 2, 100 }, { "瓶", 2, 80 } },
+}
+Segment = function(s, e) return { _start = s, _end = e } end
+Set = function(t) return t end
+local function make_env(inp)
+    return {
+        engine = { context = { input = inp } },
+        translator = {
+            query = function(_, key)
+                local rows = fake_dict[key] or {}
+                local i = 0
+                return {
+                    iter = function()
+                        return function()
+                            i = i + 1
+                            local r = rows[i]
+                            if not r then return nil end
+                            return { text = r[1], _end = r[2], quality = r[3], type = "phrase" }
+                        end, nil
+                    end
+                }
+            end
+        },
+        cache = {}, cache_size = 0, weights = {}, decoded = {}, raw = {}, raw_size = 0,
+    }
+end
+
+local function alt_texts(line)
+    local out, idx = {}, 0
+    for field in (line .. "\t"):gmatch("(.-)\t") do
+        idx = idx + 1
+        if idx >= 6 then out[#out + 1] = field:match("^[^\31]*") end
+    end
+    return table.concat(out, ",")
+end
+
+-- 5a. 单音节 xp：原首选「写」被 GPT-2 重选为「谢」（未标橙），「写」排进第一备选；未重选时仍为 5 项且不含「写」。
+local prop_xp = sentences._last_alts(make_env("xp"), { "xp" }, { 0 }, { { first = 1, last = 1, text = "写", share = 25 } })
+local after_repick = m._apply(tree("0a0\t0\t2\txp\t谢\31"), prop_xp, "xp")
+assert(after_repick and alt_texts(after_repick) == "写,些,协,鞋,械", after_repick)
+local after_same = m._apply(tree("0a0\t0\t2\txp\t写\31"), prop_xp, "xp")
+assert(after_same and alt_texts(after_same) == "些,谢,协,鞋,械", after_same)
+
+-- 5b. 双音节 uvpy：未重选时仍保持满额 6 项不缩水；GPT-2 重选为「水瓶」（未标橙）时「水平」排第 1 备选，且标橙时不重复。
+local prop_uvpy = sentences._last_alts(make_env("uvpy"), { "uv", "py" }, { 0, 2 }, { { first = 1, last = 2, text = "水平", share = 28 } })
+local uvpy_same = m._apply(tree("0a0\t0\t4\tuvpy\t水平\31"), prop_uvpy, "uvpy")
+assert(uvpy_same and alt_texts(uvpy_same) == "水瓶,水萍,水坪,水屏,谁,谁平", uvpy_same)
+local uvpy_repick = m._apply(tree("0a0\t0\t4\tuvpy\t水瓶\31"), prop_uvpy, "uvpy")
+assert(uvpy_repick and alt_texts(uvpy_repick) == "水平,水萍,水坪,水屏,谁,谁平", uvpy_repick)
+local uvpy_orange = m._apply(tree("0ua0\t0\t4\tuvpy\t水瓶\31\t" .. alt("水平", 4)), prop_uvpy, "uvpy")
+assert(uvpy_orange and alt_texts(uvpy_orange) == "水平,水萍,水坪,水屏,谁,谁平", uvpy_orange)
+
 print("test-last-alts: ok")
