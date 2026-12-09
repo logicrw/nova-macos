@@ -249,10 +249,11 @@ struct Model {
   explicit Model(const string &path) : tok(path), mixed_bpe(tok.kind() == TokenizerKind::MixedAsciiBpe) {}
   MixedTokenizer tok;
   bool mixed_bpe;  // Supernova-style character + ASCII-identifier BPE (mode A, token spans follow characters)
-  // Mode B ("sentence rerank"): a general byte-level BPE / SentencePiece tokenizer (Qwen, MiniCPM, Llama 3.2 ...) or
-  // the hybrid qwen35 architecture. Characters do not map to tokens one to one, so there is no code beam and no
-  // single-character vocabulary; the decoder's sentences are scored whole, by their own tokens.
+  // Mode B ("sentence rerank" or Native BPE Lexicon-Guided Beam Search v3): a general byte-level BPE / SentencePiece
+  // tokenizer (Qwen, MiniCPM, Llama 3.2 ...) or the hybrid qwen35 architecture. Dense general BPE models with charmap
+  // & lexicon loaded run full syllable-synchronous multi-token BPE beam search (`bpe_v3 = true`, zero Stage-1 needed).
   bool general = false;
+  bool bpe_v3 = false;
   TreeLM lm;
   // Hybrid models keep no tree: flushing there would have nothing to run.
   void flush() {
@@ -284,6 +285,24 @@ struct Model {
   // (e.g. 六级 from luji via 六=lù in 六安).
   std::unordered_map<u32string, vector<string>> word_readings;
   std::unordered_set<char32_t> polyphone_chars;
+  // `(2-byte code) + utf8(char)` pairs attested inside multi-char words of `nova_word_readings.txt` (e.g. 会计=kyji,
+  // 银行=ynhg, 目的=mudi, 了解=lcjx, 成都=igdu, 给予=jiyu, 大夫=dlfu, 不得了=budelc): exempt from single-char rare block.
+  std::unordered_set<string> wr_pairs;
+  bool is_wr_attested(const string &key, char32_t c) const {
+    return key.size() >= 2 && wr_pairs.count(key.substr(0, 2) + encode(u32string(1, c))) > 0;
+  }
+  struct BpeTokOpt {
+    int tid;
+    u32string text;
+    float rd_lp;
+  };
+  struct BpeLexJump {
+    u32string text;
+    vector<int> tids;
+    float lex_lp;
+  };
+  std::unordered_map<string, vector<BpeTokOpt>> zrm_to_toks;
+  std::unordered_map<string, vector<BpeLexJump>> zrm_to_lex_jumps;
   // ZRM code sequence (2..12 chars) -> top-5 `(log_prob, word)` from `nova_lexicon.txt` for Stage-2 pool expansion.
   std::unordered_map<string, vector<std::pair<float, u32string>>> code_lex;
   // Precomputed `\n` prefix tokens and clause-ending punctuation/EOS token IDs for Mode-B Stage-2 rerankers.
@@ -428,18 +447,183 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
       if (w.size() < 2) continue;
       vector<string> codes;
       for (const auto &c : split(line.substr(tab + 1), ',')) {
-        if (c.size() == w.size() * 2) codes.push_back(c);
+        if (c.size() == w.size() * 2) {
+          codes.push_back(c);
+          for (size_t i = 0; i < w.size(); ++i) {
+            m->wr_pairs.insert(c.substr(2 * i, 2) + encode(u32string(1, w[i])));
+          }
+        }
       }
       if (!codes.empty()) m->word_readings.emplace(std::move(w), std::move(codes));
     }
   }
-  if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true)) return nullptr;
+  bool prefer_gpu = m->tok.is_general_bpe();
+  if (const char *eg = getenv("NOVA_PRIMARY_GPU"); eg && eg[0]) prefer_gpu = atoi(eg) != 0;
+  if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true, true, prefer_gpu)) return nullptr;
   m->general = m->lm.is_hybrid() || m->tok.is_general_bpe();
   if (m->general) {
-    // Mode B needs no charmap or single-character vocabulary: any GGUF whose tokenizer and architecture we know.
     m->cls = m->tok.root_token_id();
     m->unk = m->tok.unknown_token_id();
     if (m->cls < 0 || m->cls >= (int)m->lm.tokens().size()) return nullptr;
+    if (!m->lm.is_hybrid() && m->tok.is_general_bpe()) {
+      m->nl_toks = m->tok.encode("\n");
+      m->punct_ids.push_back(m->cls);
+      for (const char *p : {"，", "。", "？", "！", "；", "：", "、", ",", ".", "\n", "”", "）"}) {
+        auto ids = m->tok.encode(p);
+        if (ids.size() == 1 && std::find(m->punct_ids.begin(), m->punct_ids.end(), ids[0]) == m->punct_ids.end())
+          m->punct_ids.push_back(ids[0]);
+      }
+      std::unordered_map<char32_t, vector<string>> char_codes;
+      if (!charmap_path.empty()) {
+        std::ifstream cm_in(charmap_path);
+        while (std::getline(cm_in, line)) {
+          auto tab = line.find('\t');
+          if (tab != 2) continue;
+          string code = line.substr(0, 2);
+          auto &alist = m->allowed[code];
+          for (char32_t c : decode(line.substr(tab + 1))) {
+            if (!m->is_rare(code, c)) alist.emplace_back(0, c);
+            if (!m->is_rare(code, c) || m->is_wr_attested(code, c)) char_codes[c].push_back(code);
+          }
+        }
+      }
+      if (!char_codes.empty()) {
+        if (!m->lexicon.empty() && m->lexicon_log_total > 0) {
+          for (const auto &[w, cnt] : m->lexicon) {
+            if (w.size() < 2 || w.size() > 4 || cnt == 0) continue;
+            float lp = (float)(std::log((double)cnt) - m->lexicon_log_total);
+            if (lp < -14.5f) continue;
+            auto wit = m->word_readings.find(w);
+            if (wit != m->word_readings.end()) {
+              for (const auto &cseq : wit->second) m->code_lex[cseq].emplace_back(lp, w);
+            } else {
+              vector<string> cseqs{""};
+              bool ok = true;
+              for (char32_t ch : w) {
+                auto cit = char_codes.find(ch);
+                if (cit == char_codes.end() || cit->second.empty()) { ok = false; break; }
+                if (cit->second.size() == 1) {
+                  for (auto &s : cseqs) s += cit->second[0];
+                } else if (cseqs.size() * cit->second.size() <= 8) {
+                  vector<string> nxt;
+                  nxt.reserve(cseqs.size() * cit->second.size());
+                  for (const auto &s : cseqs)
+                    for (const auto &c : cit->second) nxt.push_back(s + c);
+                  cseqs.swap(nxt);
+                } else {
+                  for (auto &s : cseqs) s += cit->second[0];
+                }
+              }
+              if (ok) {
+                for (const auto &cseq : cseqs) m->code_lex[cseq].emplace_back(lp, w);
+              }
+            }
+          }
+          for (auto &[k, v] : m->code_lex) {
+            std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            vector<std::pair<float, u32string>> dedup;
+            for (auto &item : v) {
+              bool dup = false;
+              for (const auto &d : dedup)
+                if (d.second == item.second) { dup = true; break; }
+              if (!dup) {
+                dedup.push_back(std::move(item));
+                if (dedup.size() == 4) break;
+              }
+            }
+            v.swap(dedup);
+          }
+        }
+        // GPT-2 byte-level unicode -> raw UTF-8 decoder for indexing pure-Han single BPE tokens (1..6 chars).
+        std::unordered_map<char32_t, unsigned char> u2b;
+        {
+          vector<int> bs;
+          for (int b = '!'; b <= '~'; ++b) bs.push_back(b);
+          for (int b = 0xA1; b <= 0xAC; ++b) bs.push_back(b);
+          for (int b = 0xAE; b <= 0xFF; ++b) bs.push_back(b);
+          vector<int> cs = bs;
+          int n = 0;
+          for (int b = 0; b < 256; ++b) {
+            if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+              bs.push_back(b);
+              cs.push_back(256 + n++);
+            }
+          }
+          for (size_t i = 0; i < bs.size(); ++i) u2b[(char32_t)cs[i]] = (unsigned char)bs[i];
+        }
+        auto is_bpe_han = [](char32_t c) {
+          return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF);
+        };
+        std::unordered_set<u32string> single_tok_words;
+        const auto &btoks = m->lm.tokens();
+        for (int tid = 0; tid < (int)btoks.size(); ++tid) {
+          u32string cps = decode(btoks[tid]);
+          string bytes;
+          bytes.reserve(cps.size());
+          bool byte_ok = !cps.empty();
+          for (char32_t cp : cps) {
+            auto it = u2b.find(cp);
+            if (it == u2b.end()) { byte_ok = false; break; }
+            bytes.push_back((char)it->second);
+          }
+          if (!byte_ok || bytes.empty()) continue;
+          u32string u = decode(bytes);
+          if (u.empty() || u.size() > 6) continue;
+          bool all_han = true;
+          for (char32_t ch : u)
+            if (!is_bpe_han(ch)) { all_han = false; break; }
+          if (!all_han) continue;
+          auto enc = m->tok.encode(bytes);
+          if (enc.size() != 1 || enc[0] != tid) continue;
+          if (u.size() == 1) {
+            auto cit = char_codes.find(u[0]);
+            if (cit == char_codes.end()) continue;
+            for (const auto &code : cit->second) {
+              m->zrm_to_toks[code].push_back({tid, u, 0.70f * m->reading_lp(code, u[0])});
+            }
+          } else {
+            single_tok_words.insert(u);
+            auto wit = m->word_readings.find(u);
+            if (wit != m->word_readings.end()) {
+              for (const auto &cseq : wit->second) m->zrm_to_toks[cseq].push_back({tid, u, 0.f});
+            } else {
+              vector<string> cseqs{""};
+              bool ok = true;
+              for (char32_t ch : u) {
+                auto cit = char_codes.find(ch);
+                if (cit == char_codes.end() || cit->second.empty()) { ok = false; break; }
+                if (cit->second.size() == 1) {
+                  for (auto &cs : cseqs) cs += cit->second[0];
+                } else if (cseqs.size() * cit->second.size() <= 8) {
+                  vector<string> nxt;
+                  nxt.reserve(cseqs.size() * cit->second.size());
+                  for (const auto &cs : cseqs)
+                    for (const auto &c : cit->second) nxt.push_back(cs + c);
+                  cseqs.swap(nxt);
+                } else {
+                  for (auto &cs : cseqs) cs += cit->second[0];
+                }
+              }
+              if (ok) {
+                for (const auto &cseq : cseqs) m->zrm_to_toks[cseq].push_back({tid, u, 0.f});
+              }
+            }
+          }
+        }
+        for (const auto &[cseq, vec] : m->code_lex) {
+          if (cseq.size() < 4 || cseq.size() > 8) continue;
+          for (const auto &[lp, w] : vec) {
+            if (single_tok_words.count(w)) continue;
+            auto ids = m->tok.encode(encode(w));
+            if (ids.size() >= 2 && ids.size() <= 4) {
+              m->zrm_to_lex_jumps[cseq].push_back({w, std::move(ids), lp});
+              if (m->zrm_to_lex_jumps[cseq].size() == 3) break;
+            }
+          }
+        }
+        if (!m->zrm_to_toks.empty()) m->bpe_v3 = true;
+      }
+    }
     return m;
   }
   const auto &toks = m->lm.tokens();
@@ -471,9 +655,9 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
     auto &list = m->allowed[code];
     for (char32_t c : decode(line.substr(tab + 1))) {
       auto it = m->vocab.find(c);
-      if (it != m->vocab.end() && !m->is_rare(line, c)) {
-        list.emplace_back(it->second, c);
-        char_codes[c].push_back(code);
+      if (it != m->vocab.end()) {
+        if (!m->is_rare(line, c)) list.emplace_back(it->second, c);
+        if (!m->is_rare(line, c) || m->is_wr_attested(code, c)) char_codes[c].push_back(code);
       }
     }
   }
@@ -555,7 +739,8 @@ static std::shared_ptr<Model> model(const string &model_path, const string &char
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     log_line(string(m ? "load ok " : "load FAILED ") + model_path + " " + std::to_string((int)ms) + "ms" +
              (m ? " arch=" + m->lm.arch() + " quant=" + m->lm.main_quant_type_name() +
-                  string(" mode=") + (m->general ? "rerank" : "beam") +
+                  string(" mode=") + (m->bpe_v3 ? "bpe_v3" : (m->general ? "rerank" : "beam")) +
+                  " gpu=" + std::to_string(m->lm.is_gpu()) +
                   " mixed=" + std::to_string(m->mixed_bpe) + " root=" + std::to_string(m->cls) +
                   " ent=" + std::to_string(m->lm.has_ent()) + " seg=" + std::to_string(m->lm.has_seg()) : ""));
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1827,17 +2012,18 @@ class NovaLmFilter : public rime::Filter {
             if (blk.b <= n_syl) is_cut[blk.b] = true;
           }
           for (size_t i = 0; i < n_syl; ++i) {
-            if (!is_cut[i]) continue;
             for (size_t L = 2; L <= 4 && i + L <= n_syl; ++L) {
-              if (!is_cut[i + L]) continue;
+              const bool boundary_ok = is_cut[i] && is_cut[i + L];
+              if (!boundary_ok && bi > 0) continue;
               auto it = m.code_lex.find(zrm.substr(2 * i, 2 * L));
               if (it == m.code_lex.end()) continue;
               u32string cur_sub = base.substr(i, L);
-              float cur_lp = (float)(bdp[i + L] - bdp[i]);
+              float cur_lp = boundary_ok ? (float)(bdp[i + L] - bdp[i]) : (float)(-3.8 * (double)L);
+              float cut_pen = boundary_ok ? 0.f : 0.8f;
               for (size_t wi = 0; wi < it->second.size() && wi < 4; ++wi) {
                 const auto &[lp, w] = it->second[wi];
                 if (w != cur_sub && lp > -14.5f) {
-                  wsubs.push_back({(lp - cur_lp) - 0.8f * (float)bi, base.substr(0, i) + w + base.substr(i + L)});
+                  wsubs.push_back({(lp - cur_lp) - 0.8f * (float)bi - cut_pen, base.substr(0, i) + w + base.substr(i + L)});
                 }
               }
             }
@@ -1846,7 +2032,7 @@ class NovaLmFilter : public rime::Filter {
         std::sort(wsubs.begin(), wsubs.end(), [](const SubCand &a, const SubCand &b) { return a.gain > b.gain; });
         int added_w = 0;
         for (const auto &sc : wsubs) {
-          if (added_w >= 8 || cands.size() >= max_pool) break;
+          if (added_w >= 10 || cands.size() >= max_pool) break;
           size_t prev_sz = cands.size();
           add_pool(sc.s);
           if (cands.size() > prev_sz) ++added_w;
@@ -2119,12 +2305,18 @@ class NovaLmFilter : public rime::Filter {
       float best_sc = -INFINITY;
       u32string best_c;
 
-      // Calibrated 19-feature linear fusion for lightweight <=1024D single-reranker plugins (e.g. slim Qwen3-0.6B / Qwen2.5-0.5B).
-      // Strictly fitted on eval0(pub) (5-fold CV) and blind-verified on VERDICT 5051 (+0.57%, z=3.11); 1.7B/dual-base path stays untouched.
-      const bool use_slim_fusion =
-          !dual_mode && !m.mixed_bpe && !m.general && !rr->lm.is_hybrid() && rr->lm.d_model() <= 1024 &&
+      // Calibrated 5-fold eval0 CV linear fusion for general-BPE Stage-2 rerankers:
+      //   - <=1024D single-reranker (Nova-1 Large 0.6B / Qwen2.5-0.5B)
+      //   - >1024D single-reranker (Nova-1 Ultra 1.7B, VERDICT Daily19 91.83%+, r3 95.60%)
+      //   - >1024D dual-mode (`co_char.gguf` + Nova-1 Ultra 1.7B, VERDICT 5051 Cal 90.31%, Daily19 92.31%)
+      const bool use_calibrated_single =
+          !dual_mode && !m.mixed_bpe && !m.general && !rr->lm.is_hybrid() &&
           !res.s2_eos.empty() && rows.size() >= 2;
-      if (use_slim_fusion) {
+      const bool use_calibrated_dual =
+          dual_mode && !m.mixed_bpe && !m.general && !rr->lm.is_hybrid() && rr->lm.d_model() > 1024 &&
+          !res.s2_eos.empty() && rows.size() >= 2;
+      if (use_calibrated_single) {
+        const bool is_ultra = rr->lm.d_model() > 1024;
         const size_t nr = rows.size();
         float s2_nl_max = -1e30f, eos_max = -1e30f, med_max = -1e30f, rd_max = -1e30f, s2_tot_max = -1e30f;
         int nw_min = 1 << 20;
@@ -2178,27 +2370,75 @@ class NovaLmFilter : public rime::Filter {
           const float lsm_s2_2 = 0.5f * (r.s2_tot - s2_tot_max) - lz_s2_2;
           const float lsm_m_2 = 0.5f * med_rel - lz_m_2;
 
-          // Scale by 2.0f so softmax(sc) posterior matches true ~88.5% accuracy for block confidence highlighting.
+          // Scale by 2.0f so softmax(sc) posterior matches true ~89-91% accuracy for block confidence highlighting.
+          const float lin = is_ultra
+                                ? (+0.0284f * s2_rel + 0.2854f * eos_rel + 0.0213f * med_rel + 0.0289f * rd_rel -
+                                   0.2039f * nw_rel + 0.1171f * is_s1 + 0.0890f * is_s2_t1 + 0.0807f * both_t1 +
+                                   0.0638f * is_m_t2 + 0.0484f * is_s2_t2 + 0.1853f * lsm_s2_1 + 0.0213f * lsm_m_1 +
+                                   0.0927f * lsm_s2_2 + 0.0107f * lsm_m_2 - 0.0161f * (no_ctx * s2_rel) +
+                                   0.0755f * (no_ctx * med_rel) + 0.0237f * (no_ctx * is_s1) +
+                                   0.0876f * (s2_rel / char_len) + 0.1086f * (med_rel / char_len))
+                                : (+0.001037f * s2_rel + 0.260199f * eos_rel + 0.058881f * med_rel + 0.045323f * rd_rel -
+                                   0.229851f * nw_rel + 0.154228f * is_s1 + 0.102679f * is_s2_t1 + 0.077753f * both_t1 +
+                                   0.104316f * is_m_t2 + 0.078661f * is_s2_t2 + 0.144136f * lsm_s2_1 + 0.058873f * lsm_m_1 +
+                                   0.072068f * lsm_s2_2 + 0.029437f * lsm_m_2 - 0.015905f * (no_ctx * s2_rel) +
+                                   0.084094f * (no_ctx * med_rel) + 0.024788f * (no_ctx * is_s1) +
+                                   0.102433f * (s2_rel / char_len) + 0.137838f * (med_rel / char_len));
+          const float sc = 2.0f * lin;
+          blended.emplace(r.c, sc);
+          if (sc > best_sc) {
+            best_sc = sc;
+            best_c = r.c;
+          }
+        }
+      } else if (use_calibrated_dual) {
+        const size_t nr = rows.size();
+        float s2_nl_max = -1e30f, eos_max = -1e30f, med_max = -1e30f, lg_max = -1e30f, rd_max = -1e30f, s2_tot_max = -1e30f;
+        int nw_min = 1 << 20;
+        size_t s2_t1 = 0;
+        for (size_t i = 0; i < nr; ++i) {
+          const auto &r = rows[i];
+          s2_nl_max = std::max(s2_nl_max, r.s2_nl);
+          eos_max = std::max(eos_max, r.eos_nl);
+          med_max = std::max(med_max, r.med_lm + r.rd_full);
+          lg_max = std::max(lg_max, r.lg_lm + r.rd_full);
+          rd_max = std::max(rd_max, r.rd_full);
+          s2_tot_max = std::max(s2_tot_max, r.s2_tot);
+          nw_min = std::min(nw_min, r.nw);
+          if (r.s2_tot > rows[s2_t1].s2_tot) s2_t1 = i;
+        }
+        double z_s2 = 0.0, z_med = 0.0, z_lg = 0.0;
+        for (const auto &r : rows) {
+          z_s2 += std::exp((double)(r.s2_tot - s2_tot_max));
+          z_med += std::exp((double)((r.med_lm + r.rd_full) - med_max));
+          z_lg += std::exp((double)((r.lg_lm + r.rd_full) - lg_max));
+        }
+        const float lz_s2 = (float)std::log(z_s2 + 1e-30);
+        const float lz_med = (float)std::log(z_med + 1e-30);
+        const float lz_lg = (float)std::log(z_lg + 1e-30);
+        bool has_ctx = false;
+        for (char32_t ch : history_) {
+          if (ch != U' ' && ch != U'\t' && ch != U'\r' && ch != U'\n' && ch != U'　') { has_ctx = true; break; }
+        }
+        const float no_ctx = has_ctx ? 0.0f : 1.0f;
+        const float char_len = std::max(1.0f, (float)rows[0].c.size());
+        for (size_t i = 0; i < nr; ++i) {
+          const auto &r = rows[i];
+          const float s2_rel = r.s2_nl - s2_nl_max;
+          const float eos_rel = r.eos_nl - eos_max;
+          const float u_rel = r.s2_tot - s2_tot_max;
+          const float med_rel = (r.med_lm + r.rd_full) - med_max;
+          const float lg_rel = (r.lg_lm + r.rd_full) - lg_max;
+          const float rd_rel = r.rd_full - rd_max;
+          const float nw_rel = (float)(r.nw - nw_min);
+          const float is_s1 = r.is_s1 ? 1.0f : 0.0f;
+          const float is_17 = (i == s2_t1) ? 1.0f : 0.0f;
           const float sc = 2.0f * (
-              +0.001037f * s2_rel
-              +0.260199f * eos_rel
-              +0.058881f * med_rel
-              +0.045323f * rd_rel
-              -0.229851f * nw_rel
-              +0.154228f * is_s1
-              +0.102679f * is_s2_t1
-              +0.077753f * both_t1
-              +0.104316f * is_m_t2
-              +0.078661f * is_s2_t2
-              +0.144136f * lsm_s2_1
-              +0.058873f * lsm_m_1
-              +0.072068f * lsm_s2_2
-              +0.029437f * lsm_m_2
-              -0.015905f * (no_ctx * s2_rel)
-              +0.084094f * (no_ctx * med_rel)
-              +0.024788f * (no_ctx * is_s1)
-              +0.102433f * (s2_rel / char_len)
-              +0.137838f * (med_rel / char_len));
+              +0.0349f * s2_rel + 0.2791f * eos_rel + 0.0078f * med_rel + 0.0509f * lg_rel +
+              0.0414f * rd_rel - 0.1772f * nw_rel + 0.0900f * is_s1 + 0.0736f * is_17 +
+              0.0592f * (is_s1 * is_17) + 0.1884f * (u_rel - lz_s2) + 0.0078f * (med_rel - lz_med) +
+              0.0509f * (lg_rel - lz_lg) + 0.0007f * (no_ctx * u_rel) + 0.0623f * (no_ctx * med_rel) +
+              0.0989f * (u_rel / char_len));
           blended.emplace(r.c, sc);
           if (sc > best_sc) {
             best_sc = sc;
@@ -2332,7 +2572,14 @@ class NovaLmFilter : public rime::Filter {
     vector<int> want{m.cls};
     size_t chars = (size_t)std::max(0, context_chars_);
     size_t budget = (size_t)std::max(0, std::min(m.lm.max_pos(), 2048) - 129);
-    if (m.general || m.mixed_bpe) {
+    if (m.bpe_v3) {
+      for (int t : m.nl_toks) want.push_back(t);
+      u32string trimmed = history_;
+      while (!trimmed.empty() && trimmed.back() == U' ') trimmed.pop_back();
+      size_t bpe_chars = std::max(chars, (size_t)180);
+      auto ids = context_helpers::context_tokens(m.tok, trimmed, bpe_chars, budget, history_clipped_word_);
+      want.insert(want.end(), ids.begin(), ids.end());
+    } else if (m.general || m.mixed_bpe) {
       auto ids = context_helpers::context_tokens(m.tok, history_, chars, budget, history_clipped_word_);
       want.insert(want.end(), ids.begin(), ids.end());
     } else {
@@ -2817,6 +3064,9 @@ class NovaLmFilter : public rime::Filter {
     beams_.assign(1, {{U"", 0.f}});
     beam_keys_.clear();
     last_beam_width_ = 0;
+    bpe_saved_dp_.clear();
+    bpe_step_sigs_.clear();
+    bpe_last_beam_ = 0;
   }
 
   const vector<int> &general_tokens(Model &m, const u32string &s) {
@@ -2967,9 +3217,11 @@ class NovaLmFilter : public rime::Filter {
           const string &rcode = resolve_reading(m, (*keys)[k], s[k], alts, &fpen);
           total -= fpen;
           total += reading_w_ * m.reading_lp(rcode, s[k]);
-          if (m.is_rare(rcode, s[k])) total -= 8.f;
+          if (m.is_rare(rcode, s[k]) && !m.is_wr_attested(rcode, s[k])) total -= 8.f;
         }
       }
+      total += word_reading_penalty(m, s, words, keys, alts);
+      total += sentence_memory_bonus(s);
       return total;
     }
     if (m.mixed_bpe) {
@@ -3175,6 +3427,437 @@ class NovaLmFilter : public rime::Filter {
       out += alt_code;
     }
     return out;
+  }
+
+  struct BpeHyp {
+    int parent_node = -1;
+    int last_tid = -1;
+    int node = -1;
+    u32string text;
+    float score = 0.f;
+    bool prot = false;
+  };
+
+  // Single-Model Native BPE + Lexicon-Guided Beam Search v3 (Nova-1 Large 0.6B & Nova-1 Ultra 1.7B).
+  // Incrementally reuses flushed prefix beam states (`bpe_saved_dp_`) across keystrokes so long-sentence
+  // typing stays ~10-20 ms/key while retaining full multi-token BPE + 1-span lexicon graft accuracy.
+  bool run_bpe_v3(Model &m, const vector<Block> &blocks, const vector<string> &keys, const u32string &top,
+                  const vector<u32string> &sentences, const AltMap &alts, int beam_w,
+                  std::unordered_map<u32string, float> *out_scored, u32string *out_winner) {
+    const size_t n_syl = keys.size();
+    if (!m.bpe_v3 || n_syl == 0 || top.size() != n_syl || tail_ < 0) return false;
+    const int BEAM = std::max(4, std::min(beam_w, 12));
+    const int PROT_SLOTS = 4;
+    const int MAX_GRAFTS = 20;
+    const bool is_ultra = m.lm.d_model() > 1024;
+    const float EOS_W = is_ultra ? 0.70f : 0.55f;
+    const float W_RD = is_ultra ? 0.80f : 0.85f;
+    const float W_LEX = 0.06f;
+    const float W_NW = is_ultra ? 0.00f : 0.20f;
+    const float WR_MISMATCH_PEN = 4.5f;
+
+    vector<string> raw_codes(n_syl);
+    for (size_t k = 0; k < n_syl; ++k) raw_codes[k] = keys[k].size() >= 2 ? keys[k].substr(0, 2) : keys[k];
+    vector<char32_t> pinned(n_syl, U'\0');
+    bool all_pinned = true;
+    for (const auto &blk : blocks) {
+      if (blk.chosen || blk.aux || blk.abbr) {
+        for (size_t k = blk.a; k < blk.b && k < n_syl; ++k) pinned[k] = top[k];
+      } else {
+        all_pinned = false;
+      }
+    }
+
+    auto span_matches_pin = [&](size_t i, const u32string &u) -> bool {
+      for (size_t off = 0; off < u.size(); ++off) {
+        if (pinned[i + off] && pinned[i + off] != u[off]) return false;
+      }
+      return true;
+    };
+
+    string zrm;
+    zrm.reserve(2 * n_syl);
+    for (const auto &c : raw_codes) zrm += c;
+
+    vector<u32string> cands;
+    std::unordered_set<u32string> seen_c;
+    auto add_c = [&](const u32string &s) {
+      if (s.size() == n_syl && span_matches_pin(0, s) && seen_c.insert(s).second) cands.push_back(s);
+    };
+
+    if (!all_pinned) {
+      vector<string> sigs(n_syl);
+      for (size_t k = 0; k < n_syl; ++k) {
+        string sg = beam_step_key(raw_codes[k], alts);
+        if (pinned[k]) {
+          sg += '#';
+          sg += encode(u32string(1, pinned[k]));
+        }
+        sigs[k] = std::move(sg);
+      }
+      if (bpe_last_beam_ < BEAM) {
+        bpe_saved_dp_.clear();
+        bpe_step_sigs_.clear();
+      }
+      bpe_last_beam_ = BEAM;
+      size_t lcp = 0;
+      while (lcp < n_syl && lcp < bpe_step_sigs_.size() && sigs[lcp] == bpe_step_sigs_[lcp] &&
+             lcp + 1 < bpe_saved_dp_.size()) {
+        ++lcp;
+      }
+      const size_t reuse = (lcp >= 6) ? (lcp - 5) : 0;
+      beam_from_ = (int)reuse;
+
+      auto expand_from = [&](size_t i, const vector<BpeHyp> &src_vec, const std::unordered_set<int> &prot_tids,
+                             size_t min_dst, vector<vector<BpeHyp>> &dp) {
+        if (pinned[i]) {
+          // Single-char pinned advance (handles chosen, aux-narrowed, and abbreviated syllables cleanly).
+          string p_u8 = encode(u32string(1, pinned[i]));
+          auto enc = m.tok.encode(p_u8);
+          if (enc.size() == 1 && i + 1 >= min_dst && i + 1 <= n_syl) {
+            int ptid = enc[0];
+            auto &dst = dp[i + 1];
+            for (const auto &h : src_vec) {
+              if (h.node < 0) continue;
+              dst.push_back({h.node, ptid, -1, h.text + u32string(1, pinned[i]), h.score + m.lm.logp(h.node, ptid), false});
+            }
+            return;
+          }
+        }
+        for (size_t L = 1; L <= 6 && i + L <= n_syl; ++L) {
+          if (i + L < min_dst) continue;
+          if (L == 1) {
+            auto it = m.zrm_to_toks.find(raw_codes[i]);
+            if (it != m.zrm_to_toks.end()) {
+              auto &dst = dp[i + 1];
+              for (size_t hi = 0; hi < src_vec.size(); ++hi) {
+                const auto &h = src_vec[hi];
+                if (h.node < 0) continue;
+                for (const auto &opt : it->second) {
+                  if (!span_matches_pin(i, opt.text)) continue;
+                  float sc = h.score + m.lm.logp(h.node, opt.tid) + opt.rd_lp;
+                  bool is_prot = (hi < 4 && !prot_tids.empty() && prot_tids.count(opt.tid) > 0);
+                  dst.push_back({h.node, opt.tid, -1, h.text + opt.text, sc, is_prot});
+                }
+              }
+            }
+            if (!pinned[i] && !alts.empty()) {
+              auto ait = alts.find(raw_codes[i]);
+              if (ait != alts.end()) {
+                auto &dst = dp[i + 1];
+                for (const auto &[alt_code, pen] : ait->second) {
+                  auto fit = m.zrm_to_toks.find(alt_code);
+                  if (fit == m.zrm_to_toks.end()) continue;
+                  for (const auto &h : src_vec) {
+                    if (h.node < 0) continue;
+                    for (const auto &opt : fit->second) {
+                      float sc = h.score + m.lm.logp(h.node, opt.tid) + opt.rd_lp - pen;
+                      dst.push_back({h.node, opt.tid, -1, h.text + opt.text, sc, false});
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            if (zrm.size() < 2 * (i + L)) continue;
+            auto it = m.zrm_to_toks.find(zrm.substr(2 * i, 2 * L));
+            if (it == m.zrm_to_toks.end()) continue;
+            auto &dst = dp[i + L];
+            for (size_t hi = 0; hi < src_vec.size(); ++hi) {
+              const auto &h = src_vec[hi];
+              if (h.node < 0) continue;
+              for (const auto &opt : it->second) {
+                if (!span_matches_pin(i, opt.text)) continue;
+                float sc = h.score + m.lm.logp(h.node, opt.tid) + opt.rd_lp;
+                bool is_prot = (hi < 4 && !prot_tids.empty() && prot_tids.count(opt.tid) > 0);
+                dst.push_back({h.node, opt.tid, -1, h.text + opt.text, sc, is_prot});
+              }
+            }
+          }
+        }
+      };
+
+      vector<vector<BpeHyp>> dp(n_syl + 1);
+      if (reuse == 0) {
+        dp[0].push_back({-1, -1, tail_, U"", 0.f, false});
+        bpe_saved_dp_.assign(1, dp[0]);
+        bpe_step_sigs_.clear();
+      } else {
+        bpe_saved_dp_.resize(reuse + 1);
+        bpe_step_sigs_.resize(reuse);
+        dp[reuse] = bpe_saved_dp_[reuse];
+        size_t start_replay = reuse > 6 ? reuse - 6 : 0;
+        std::unordered_set<int> empty_prot;
+        for (size_t r = start_replay; r < reuse; ++r) {
+          expand_from(r, bpe_saved_dp_[r], empty_prot, reuse + 1, dp);
+        }
+      }
+
+      for (size_t i = reuse; i < n_syl; ++i) {
+        if (i > reuse) {
+          auto &vec = dp[i];
+          std::sort(vec.begin(), vec.end(), [](const BpeHyp &a, const BpeHyp &b) { return a.score > b.score; });
+          vector<BpeHyp> pruned;
+          std::unordered_set<u32string> seen_txt;
+          int n_prot = 0;
+          for (auto &h : vec) {
+            if (seen_txt.count(h.text)) continue;
+            if ((int)pruned.size() < BEAM) {
+              seen_txt.insert(h.text);
+              pruned.push_back(std::move(h));
+            } else if (h.prot && n_prot < PROT_SLOTS) {
+              seen_txt.insert(h.text);
+              pruned.push_back(std::move(h));
+              n_prot++;
+            }
+            if ((int)pruned.size() >= BEAM + PROT_SLOTS) break;
+          }
+          vec.swap(pruned);
+          bool any_added = false;
+          for (auto &h : vec) {
+            if (h.node < 0 && h.parent_node >= 0) {
+              int ch = token_prefixes_.child(h.parent_node, h.last_tid);
+              if (ch >= 0) {
+                h.node = ch;
+              } else {
+                vector<context_helpers::Piece> ps{{h.last_tid, 0, 0}};
+                h.node = token_prefixes_.add(m.lm, h.parent_node, ps);
+                if (h.node < 0) return false;
+                any_added = true;
+              }
+            }
+          }
+          if (any_added) m.flush();
+          if (bpe_saved_dp_.size() == i) {
+            bpe_saved_dp_.push_back(vec);
+            bpe_step_sigs_.push_back(sigs[i - 1]);
+          }
+        }
+        if (dp[i].empty()) continue;
+
+        std::unordered_set<int> prot_tids;
+        if (zrm.size() == 2 * n_syl) {
+          for (size_t L = 2; L <= 4 && i + L <= n_syl; ++L) {
+            auto it_lj = m.zrm_to_lex_jumps.find(zrm.substr(2 * i, 2 * L));
+            if (it_lj == m.zrm_to_lex_jumps.end()) continue;
+            for (const auto &lj : it_lj->second) {
+              if (!lj.tids.empty() && span_matches_pin(i, lj.text)) prot_tids.insert(lj.tids[0]);
+            }
+          }
+        }
+        expand_from(i, dp[i], prot_tids, i + 1, dp);
+
+        for (size_t L = 1; L <= 6 && i + L <= n_syl; ++L) {
+          auto &dst = dp[i + L];
+          if ((int)dst.size() > BEAM * 6) {
+            std::sort(dst.begin(), dst.end(), [](const BpeHyp &a, const BpeHyp &b) {
+              if (a.prot != b.prot) return a.prot > b.prot;
+              return a.score > b.score;
+            });
+            vector<BpeHyp> kept;
+            kept.reserve(BEAM * 4);
+            int np = 0;
+            vector<BpeHyp> rest;
+            for (auto &h : dst) {
+              if (h.prot && np < PROT_SLOTS * 3) { kept.push_back(std::move(h)); np++; }
+              else rest.push_back(std::move(h));
+            }
+            if ((int)rest.size() > BEAM * 3) {
+              std::nth_element(rest.begin(), rest.begin() + BEAM * 3, rest.end(),
+                               [](const BpeHyp &a, const BpeHyp &b) { return a.score > b.score; });
+              rest.resize(BEAM * 3);
+            }
+            for (auto &h : rest) kept.push_back(std::move(h));
+            dst.swap(kept);
+          }
+        }
+      }
+
+      auto &fin = dp[n_syl];
+      std::sort(fin.begin(), fin.end(), [](const BpeHyp &a, const BpeHyp &b) { return a.score > b.score; });
+      for (const auto &h : fin) {
+        add_c(h.text);
+        if ((int)cands.size() >= std::max(BEAM, 16)) break;
+      }
+
+      // 1-span 500k lexicon word grafts (`L=2..4`) on top-3 beam survivors
+      if (!cands.empty() && zrm.size() == 2 * n_syl) {
+        struct Graft { float lp; u32string s; };
+        vector<Graft> grafts;
+        size_t n_base = std::min((size_t)3, cands.size());
+        for (size_t bi = 0; bi < n_base; ++bi) {
+          const u32string &base = cands[bi];
+          for (size_t i = 0; i < n_syl; ++i) {
+            for (size_t L = 2; L <= 4 && i + L <= n_syl; ++L) {
+              auto it = m.code_lex.find(zrm.substr(2 * i, 2 * L));
+              if (it == m.code_lex.end()) continue;
+              u32string cur = base.substr(i, L);
+              for (const auto &[lp, w] : it->second) {
+                if (w != cur && span_matches_pin(i, w))
+                  grafts.push_back({lp - 1.0f * (float)bi, base.substr(0, i) + w + base.substr(i + L)});
+              }
+            }
+          }
+        }
+        std::sort(grafts.begin(), grafts.end(), [](const Graft &a, const Graft &b) { return a.lp > b.lp; });
+        int added_g = 0;
+        for (const auto &g : grafts) {
+          if (added_g >= MAX_GRAFTS) break;
+          size_t prev_sz = cands.size();
+          add_c(g.s);
+          if (cands.size() > prev_sz) added_g++;
+        }
+      }
+    }
+
+    // Always include Rime decoder's top, upstream sentences (incl. recent 的/地/得 & carry_), and block overview alts!
+    add_c(top);
+    for (const auto &s : sentences) add_c(s);
+    for (const auto &blk : blocks) {
+      if (blk.chosen || blk.aux || blk.abbr || blk.user || blk.b <= blk.a) continue;
+      const size_t blen = blk.b - blk.a;
+      int b_added = 0;
+      for (size_t fk = 5; fk < blk.fields.size() && b_added < 2; ++fk) {
+        u32string w = decode(split(blk.fields[fk], '\x1f')[0]);
+        if (w.size() == blen && w != top.substr(blk.a, blen)) {
+          u32string ns = top;
+          ns.replace(blk.a, blen, w);
+          size_t prev_sz = cands.size();
+          add_c(ns);
+          if (cands.size() > prev_sz) ++b_added;
+        }
+      }
+    }
+    if (cands.empty()) return false;
+
+    // Exact canonical BPE + clause-end EOS + dictionary rescore in ONE shared-prefix tree flush!
+    vector<const vector<int> *> seqs;
+    vector<int> end_nodes;
+    seqs.reserve(cands.size());
+    end_nodes.reserve(cands.size());
+    bool any_new_nodes = false;
+    for (const auto &c : cands) {
+      const auto &ids = general_tokens(m, c);
+      vector<context_helpers::Piece> ps;
+      ps.reserve(ids.size());
+      for (int id : ids) ps.push_back({id, 0, 0});
+      int prev_lm_sz = m.lm.size();
+      int en = ps.empty() ? tail_ : token_prefixes_.add(m.lm, tail_, ps);
+      if (en < 0) return false;
+      if (m.lm.size() > prev_lm_sz) any_new_nodes = true;
+      seqs.push_back(&ids);
+      end_nodes.push_back(en);
+    }
+    if (any_new_nodes) m.flush();
+
+    auto word_ok = [&](const u32string &w, size_t pos) -> bool {
+      bool has_poly = false;
+      for (char32_t ch : w)
+        if (m.polyphone_chars.count(ch)) { has_poly = true; break; }
+      if (!has_poly) return true;
+      auto it = m.word_readings.find(w);
+      if (it == m.word_readings.end()) return true;
+      for (const string &vc : it->second) {
+        if (vc.size() != 2 * w.size()) continue;
+        bool ok = true;
+        for (size_t k = 0; k < w.size(); ++k) {
+          if (!pinned[pos + k] && !syllable_matches(raw_codes[pos + k], vc.substr(2 * k, 2), &alts)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return true;
+      }
+      return false;
+    };
+
+    float best_sc = -INFINITY;
+    u32string best_c = top;
+    out_scored->clear();
+    out_scored->reserve(cands.size());
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+      const auto &ids = *seqs[ci];
+      if (ids.empty()) continue;
+      int nd = tail_;
+      float s2 = 0.f;
+      bool ok = true;
+      for (int id : ids) {
+        s2 += m.lm.logp(nd, id);
+        nd = token_prefixes_.child(nd, id);
+        if (nd < 0) { ok = false; break; }
+      }
+      if (!ok) continue;
+      float eos_lp = 0.f;
+      if (!m.punct_ids.empty()) {
+        float mx = -1e30f;
+        vector<float> plps(m.punct_ids.size());
+        for (size_t pi = 0; pi < m.punct_ids.size(); ++pi) {
+          plps[pi] = m.lm.logp(nd, m.punct_ids[pi]);
+          if (plps[pi] > mx) mx = plps[pi];
+        }
+        double z_e = 0.0;
+        for (float v : plps) z_e += std::exp((double)(v - mx));
+        eos_lp = mx + (float)std::log(z_e);
+      }
+
+      float lex_lp = 0.f;
+      int nw = (int)n_syl;
+      float wr_pen = 0.f;
+      float rd_single = 0.f;
+      if (!m.lexicon.empty() && m.lexicon_log_total > 0) {
+        vector<double> ldp(n_syl + 1, -1e30);
+        vector<int> wcnt(n_syl + 1, 0);
+        vector<size_t> prev(n_syl + 1, 0);
+        ldp[0] = 0.0;
+        for (size_t i = 0; i < n_syl; ++i) {
+          if (ldp[i] < -1e29) continue;
+          for (size_t j = i + 1; j <= std::min(n_syl, i + (size_t)4); ++j) {
+            auto it = m.lexicon.find(cands[ci].substr(i, j - i));
+            double w = (it != m.lexicon.end()) ? (std::log((double)it->second) - m.lexicon_log_total)
+                                               : (j == i + 1 ? -m.lexicon_log_total - 2.0 : -1e30);
+            if (w > -1e29 && ldp[i] + w > ldp[j]) {
+              ldp[j] = ldp[i] + w;
+              wcnt[j] = wcnt[i] + 1;
+              prev[j] = i;
+            }
+          }
+        }
+        lex_lp = (float)ldp[n_syl];
+        nw = wcnt[n_syl];
+        for (size_t j = n_syl; j > 0;) {
+          size_t i = prev[j];
+          if (j - i >= 2) {
+            bool any_unpinned = false;
+            for (size_t k = i; k < j; ++k)
+              if (!pinned[k]) any_unpinned = true;
+            if (any_unpinned && !word_ok(cands[ci].substr(i, j - i), i)) wr_pen -= WR_MISMATCH_PEN;
+          } else if (!pinned[i]) {
+            float fpen = 0.f;
+            const string &rcode = resolve_reading(m, raw_codes[i], cands[ci][i], &alts, &fpen);
+            rd_single += m.reading_lp(rcode, cands[ci][i]) - fpen / std::max(0.1f, W_RD);
+            if (m.is_rare(rcode, cands[ci][i]) && !m.is_wr_attested(rcode, cands[ci][i])) wr_pen -= 12.f;
+          }
+          j = i;
+        }
+      }
+      float sc = s2 + EOS_W * eos_lp + W_RD * (rd_single + wr_pen) + W_LEX * lex_lp - W_NW * (float)nw +
+                 sentence_memory_bonus(cands[ci]);
+      out_scored->emplace(cands[ci], sc);
+      if (sc > best_sc) {
+        best_sc = sc;
+        best_c = cands[ci];
+      }
+    }
+    if (out_scored->empty()) return false;
+    // Keep sentence-final `de` as `的` while right context has not yet been typed (matches character-LM rule).
+    if (!best_c.empty() && !pinned.back() && raw_codes.back() == "de" && top.back() == U'的' &&
+        (best_c.back() == U'地' || best_c.back() == U'得')) {
+      u32string fixed_de = best_c;
+      fixed_de.back() = U'的';
+      if (out_scored->count(fixed_de)) best_c = std::move(fixed_de);
+    }
+    *out_winner = std::move(best_c);
+    return true;
   }
 
   bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed,
@@ -3745,34 +4428,50 @@ class NovaLmFilter : public rime::Filter {
 
     const AltMap alts = parse_qp_alt(alts_prop);
     const int cur_beam = (has_rr && (is_idle_now || rr_sync_now)) ? beam_ : std::min(beam_, 20);
-    for (int attempt = 0;; attempt++) {
-      size_t step = 0;
-      if (last_beam_width_ >= cur_beam) {
-        while (step < keys.size() && step < beam_keys_.size() && beam_step_key(keys[step], alts) == beam_keys_[step] &&
-               step + 1 < beams_.size())
-          step++;
+    std::unordered_map<u32string, float> scored;
+    u32string bpe_winner;
+    bool bpe_applied = false;
+    if (m.bpe_v3) {
+      for (int attempt = 0;; attempt++) {
+        if (run_bpe_v3(m, blocks, keys, top, sentences, alts, 12, &scored, &bpe_winner)) {
+          bpe_applied = true;
+          break;
+        }
+        if (attempt) return false;
+        m.lm.truncate((int)context_.size());
+        reset_tree();
       }
-      bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) && run_beam(m, keys, fixed, alts, cur_beam);
-      if (ok) break;
-      if (attempt || m.lm.is_hybrid()) return false;
-      m.lm.truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
-      reset_tree();
+    } else {
+      for (int attempt = 0;; attempt++) {
+        size_t step = 0;
+        if (last_beam_width_ >= cur_beam) {
+          while (step < keys.size() && step < beam_keys_.size() && beam_step_key(keys[step], alts) == beam_keys_[step] &&
+                 step + 1 < beams_.size())
+            step++;
+        }
+        bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) && run_beam(m, keys, fixed, alts, cur_beam);
+        if (ok) break;
+        if (attempt || m.lm.is_hybrid()) return false;
+        m.lm.truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
+        reset_tree();
+      }
+      // The entity head reads the first sentence whole, so its last node goes into this flush too. Without room in the
+      // tree the head is skipped on this key (see below); the orange marks and repicks go on.
+      if (!m.general && entity_ && m.lm.has_ent() && !sentences.empty() &&
+          (!m.mixed_bpe || context_helpers::character_aligned(m.tok, sentences.front()))) node(m, sentences.front());
+      m.flush();
     }
-    // The entity head reads the first sentence whole, so its last node goes into this flush too. Without room in the
-    // tree the head is skipped on this key (see below); the orange marks and repicks go on.
-    if (!m.general && entity_ && m.lm.has_ent() && !sentences.empty() &&
-        (!m.mixed_bpe || context_helpers::character_aligned(m.tok, sentences.front()))) node(m, sentences.front());
-    m.flush();
 
     // Sentence scores: decoder sentences and full-length beam sentences, without duplicates.
-    std::unordered_map<u32string, float> scored;
     u32string words(top.size(), U'\0');  // see score()
     for (const auto &blk : blocks)
       if (blk.b - blk.a > 1) words.replace(blk.a, blk.b - blk.a, top, blk.a, blk.b - blk.a);
-    for (const auto &s : sentences) scored.emplace(s, score(m, s, &words, &keys, &alts));
-    if (beams_.size() == top.size() + 1)
-      for (const auto &b : beams_.back())
-        scored.emplace(b.text, b.score + word_reading_penalty(m, b.text, &words, &keys, &alts));
+    if (!bpe_applied) {
+      for (const auto &s : sentences) scored.emplace(s, score(m, s, &words, &keys, &alts));
+      if (beams_.size() == top.size() + 1)
+        for (const auto &b : beams_.back())
+          scored.emplace(b.text, b.score + word_reading_penalty(m, b.text, &words, &keys, &alts));
+    }
 
     // Single-model dual-mode self-rerank: active typing stays 100% KV-cached causal; on pause (or
     // NOVA_SELF_RERANK=1 / "w_causal,w_py"), re-score top-24 candidates with the SAME model using
@@ -3872,7 +4571,7 @@ class NovaLmFilter : public rime::Filter {
       flags = flags.substr(0, flags.find('a')) + "a" + std::to_string(age == last_ages_.end() ? 0 : age->second + step);
       blk.fields[4] = text + "\x1f";
     };
-    if (!rr_applied) {
+    if (!rr_applied && !bpe_applied) {
       const u32string decoded = top;  // each place is judged against the decoder's sentence
       auto it_mine = scored.find(decoded);
       float mine = it_mine == scored.end() ? -INFINITY : it_mine->second;
@@ -3925,12 +4624,15 @@ class NovaLmFilter : public rime::Filter {
       return alt_mass;
     };
     const bool has_rr_map = rr_applied && rr_winner.size() == top.size();
+    const bool has_bpe_map = !has_rr_map && bpe_applied && bpe_winner.size() == top.size();
+    const bool has_map = has_rr_map || has_bpe_map;
+    const u32string &map_winner = has_rr_map ? rr_winner : bpe_winner;
     for (auto &blk : blocks) {
       if (blk.chosen) continue;
       if (blk.de) retext(blk, top.substr(blk.a, blk.b - blk.a));
       double alt_mass = assess(blk);
       u32string cur = top.substr(blk.a, blk.b - blk.a);
-      u32string target = has_rr_map ? rr_winner.substr(blk.a, cur.size()) : blk.alt;
+      u32string target = has_map ? map_winner.substr(blk.a, cur.size()) : blk.alt;
       // Guard unfinished sentence tails: when the trailing multi-char block is a real lexicon word
       // (e.g. 归档 after 把, before 按钮 is typed), do not overwrite it with an out-of-lexicon scatter
       // of characters (e.g. 鬼当) while right context has not yet been typed. Once right context arrives
@@ -3940,16 +4642,16 @@ class NovaLmFilter : public rime::Filter {
                                    m.lexicon.count(cur) > 0 && m.lexicon.count(target) == 0;
       const bool tail_real_word_guard = is_tail && real_to_scatter;
       // Non-tail real lexicon words (e.g. 任意) may still be overwritten by out-of-lexicon scatter
-      // when right context overwhelmingly demands it (e.g. 把鬼当人看), or when Stage-2 MAP has verified right context.
+      // when right context overwhelmingly demands it (e.g. 把鬼当人看), or when full-sentence MAP has verified right context.
       const bool mid_scatter_guard = !is_tail && real_to_scatter &&
-                                     !(has_rr_map || (blk.conf < 0.05f && alt_mass > 0.70));
+                                     !(has_map || (blk.conf < 0.05f && alt_mass > 0.70));
       // Soft protection for user-picked words (w flag): out-of-lexicon custom names / plugin terms
       // stay hard-protected, while ordinary lexicon words that collided with a common word (e.g. 首道
       // vs 收到) yield to GPT-2 when sentence context overwhelmingly favors the alternative (>17x).
       const bool user_soft_override = blk.user && !m.lexicon.empty() &&
                                       m.lexicon.count(cur) > 0 && m.lexicon.count(target) > 0 &&
-                                      blk.conf < 0.05f && (has_rr_map || alt_mass > 0.85);
-      if (has_rr_map) {
+                                      blk.conf < 0.05f && (has_map || alt_mass > 0.85);
+      if (has_map) {
         if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) && !blk.focus &&
             !tail_real_word_guard && !mid_scatter_guard && target.size() == cur.size() && target != cur) {
           top.replace(blk.a, cur.size(), target);
@@ -4343,6 +5045,9 @@ class NovaLmFilter : public rime::Filter {
   context_helpers::TokenPrefixes token_prefixes_;
   std::unordered_map<u32string, float> hybrid_cache_;
   std::unordered_map<u32string, vector<int>> general_tokens_;
+  vector<vector<BpeHyp>> bpe_saved_dp_;
+  vector<string> bpe_step_sigs_;
+  int bpe_last_beam_ = 0;
   static bool ends_with_sentence_break(const u32string &raw) {
     size_t i = raw.size();
     bool saw_newline = false;

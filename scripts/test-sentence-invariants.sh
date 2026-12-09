@@ -377,6 +377,85 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 10. Real-librime Quanpin fuzzy regression cases (fuzzy-mandarin).
+  if (argc >= 10 && argv[9][0] != '\0') {
+    std::string fdir = std::string(argv[9]) + "\n";
+    auto setup_qp_fuzzy = [&]() {
+      api->clear_composition(sid);
+      api->set_option(sid, "zrm", False);
+      api->set_option(sid, "quanpin", True);
+      api->set_property(sid, "nova_layout", "quanpin");
+      api->set_property(sid, "nova_algebra_dirs", fdir.c_str());
+      api->set_property(sid, "nova_plugins_gen", "fuzzy_test");
+      api->set_property(sid, "nova_hooks", "");
+      api->set_property(sid, "nova_lm_reset", "1");
+    };
+    struct FuzzyTop1 {
+      const char* keys;
+      const char* want;
+    } fuzzy_top1[] = {
+        {"zhengde", "真的"},
+        {"shikao", "思考"},
+        {"qinkuang", "情况"},
+        {"zongguo", "中国"},
+        {"senme", "什么"},
+        {"cifan", "吃饭"},
+        {"lanfang", "南方"},
+        {"penyou", "朋友"},
+        {"jinchan", "经常"},
+        {"rengzheng", "认真"},
+        {"zeshi", "则是"},
+        {"jinxing", "进行"},
+        {"zhende", "真的"},
+        {"sikao", "思考"},
+    };
+    for (const auto& tc : fuzzy_top1) {
+      setup_qp_fuzzy();
+      expect_eq((std::string("fuzzy_") + tc.keys).c_str(), r.type_and_get_cand0(tc.keys), tc.want);
+    }
+
+    // Exact-vs-fuzzy balance: yishi -> 意识 with 意思 in tree; jingxin -> 精心 with 进行 in tree.
+    setup_qp_fuzzy();
+    expect_eq("fuzzy_yishi_exact_top1", r.type_and_get_cand0("yishi"), "意识");
+    expect_eq("fuzzy_yishi_tree_has_yisi", r.get_tree().find("意思") != std::string::npos ? "1" : "0", "1");
+
+    setup_qp_fuzzy();
+    r.commit_keys("shenme ");
+    expect_eq("fuzzy_shenme_yishi_ctx", r.type_and_get_cand0("yishi"), "意思");
+
+    setup_qp_fuzzy();
+    expect_eq("fuzzy_jingxin_exact_top1", r.type_and_get_cand0("jingxin"), "精心");
+    expect_eq("fuzzy_jingxin_tree_has_jinxing", r.get_tree().find("进行") != std::string::npos ? "1" : "0", "1");
+
+    // 4-syllable fuzzy: zheshiduide surfaces 则是对的 in both nova_tree and candidate list.
+    setup_qp_fuzzy();
+    for (char c : std::string("zheshiduide")) api->process_key(sid, (int)(unsigned char)c, 0);
+    RimeContext zctx = {0};
+    RIME_STRUCT_INIT(RimeContext, zctx);
+    api->get_context(sid, &zctx);
+    std::string zc0 = zctx.menu.num_candidates > 0 ? zctx.menu.candidates[0].text : "";
+    bool zcands_has = false;
+    for (int i = 0; i < zctx.menu.num_candidates; ++i) {
+      if (zctx.menu.candidates[i].text && std::string(zctx.menu.candidates[i].text) == "则是对的")
+        zcands_has = true;
+    }
+    api->free_context(&zctx);
+    expect_eq("fuzzy_zheshiduide_top1", zc0, "这是对的");
+    expect_eq("fuzzy_zheshiduide_tree_has_zeshi", r.get_tree().find("则是对的") != std::string::npos ? "1" : "0", "1");
+    expect_eq("fuzzy_zheshiduide_cands_has_zeshi", zcands_has ? "1" : "0", "1");
+
+    // Tab focus on promoted merged 2-syllable block (qinkuang).
+    setup_qp_fuzzy();
+    for (char c : std::string("qinkuang")) api->process_key(sid, (int)(unsigned char)c, 0);
+    api->process_key(sid, 0xff09, 0);
+    std::string tab_tree = r.get_tree();
+    expect_eq("fuzzy_qinkuang_tab_ok",
+              (tab_tree.find("情况") != std::string::npos && tab_tree.find("p1/") != std::string::npos) ? "1" : "0",
+              "1");
+
+    api->set_property(sid, "nova_algebra_dirs", "");
+  }
+
   api->destroy_session(sid);
   api->finalize();
   if (failures > 0) {
@@ -470,4 +549,9 @@ make_oom_hook "$TMP/oom_pcall" "oom_pcall" '    pcall(function()
     end)
     return { { text = "SURVIVED", quality = 9999 } }'
 
-(cd "$APP/Contents/MacOS" && "$TMP/test_invariants" "$TMP/shared" "$TMP/user" "$TMP/log" "$HOOKS" "$TMP/probe_hook/" "$TMP/oom_concat/" "$TMP/oom_gsub/" "$TMP/oom_pcall/")
+FUZZY_MANDARIN=""
+if [ -d "$PLUGINS_REPO/fuzzy-mandarin" ]; then
+  FUZZY_MANDARIN="$PLUGINS_REPO/fuzzy-mandarin/"
+fi
+
+(cd "$APP/Contents/MacOS" && "$TMP/test_invariants" "$TMP/shared" "$TMP/user" "$TMP/log" "$HOOKS" "$TMP/probe_hook/" "$TMP/oom_concat/" "$TMP/oom_gsub/" "$TMP/oom_pcall/" "$FUZZY_MANDARIN")

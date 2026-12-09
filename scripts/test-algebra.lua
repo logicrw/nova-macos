@@ -158,5 +158,22 @@ local sp_fangan = q.alt_splits("fangan", T.code["fang"] .. T.code["an"])
 assert(sp_fangan and sp_fangan[1] == T.code["fan"] .. T.code["gan"], "fangan should alt-split to fan+gan")
 assert(q.alt_splits("xi'an", T.code["xi"] .. T.code["an"]) == nil, "explicit apostrophe should not alt-split")
 
+-- 7. Real fuzzy-south & fuzzy-chuan plugins include ian/iang and uan/uang rules.
+for i, pid in ipairs({ "fuzzy-south", "fuzzy-chuan" }) do
+    local pdir = "../nova-plugins/plugins/" .. pid .. "/"
+    local f = io.open(pdir .. "rules.tsv", "r")
+    if f then
+        f:close()
+        context.options.quanpin = true
+        context.properties.nova_plugins_gen = "real_" .. tostring(i)
+        context.properties.nova_algebra_dirs = pdir .. "\n"
+        local grp = q._groups(context)
+        assert(has_code(q._alternates({ raw = "xian", code = T.code["xian"], kind = "s" }, grp), T.code["xiang"]),
+            pid .. ": xian should alternate to xiang")
+        assert(has_code(q._alternates({ raw = "guan", code = T.code["guan"], kind = "s" }, grp), T.code["guang"]),
+            pid .. ": guan should alternate to guang")
+    end
+end
+
 os.execute("rm -rf " .. tmp)
 print("PASS algebra hot-reload and fuzzy matching tests")
