@@ -45,6 +45,7 @@ local function clear(ctx)
     ctx:set_property("nova_pins", "")
     ctx:set_property("nova_pins_end", "")
     ctx:set_property("nova_open_from", "")
+    ctx:set_property("nova_focus_next", "")
     ctx:set_property("nova_tree", "")
     ctx:set_property("nova_tree_input", "")
     ctx:set_property("nova_cursor", "")
@@ -550,10 +551,19 @@ local function choose(env, seg, blocks, chosen, alt)
     ctx:set_property("nova_alt_page", "")
     ctx:set_property("nova_cycle", "")
     ctx:set_property("nova_redecode", "")
-    -- 聚焦时选了整块（或更长的词）就退出焦点：候选列回到最左边一个还没改的可疑块，见 nova_sentences 的
-    -- pick_overview。只换了块里的一个字（或块开头的短词）时留在这块，用户多半还要看同一个词里别的字。
+    -- 聚焦时选了整块（或更长的词）：焦点挪到右边下一块，和按一次 Tab 一样，接着改下一块；选的是最后一块才退出焦点。
+    -- 后面的块跟着重新解码，边界要等树出来才知道：先把光标放进下一块的第一个字母，nova_focus_next 记下下一块的起点，
+    -- nova_sentences 出树时按新树把光标挪到那块末尾（整块选中）。
+    -- 只换了块里的一个字（或块开头的短词）时留在这块，用户多半还要看同一个词里别的字。
     local inner = alt.to <= chosen.to and not (from == chosen.from and alt.to == chosen.to)
-    if not inner and select(2, cursor_of(ctx)) then set_cursor(ctx, #ctx.input, false) end
+    if not inner and select(2, cursor_of(ctx)) then
+        if alt.to < #input then
+            ctx:set_property("nova_focus_next", (seg._start + alt.to) .. ":" .. ctx.input)
+            set_cursor(ctx, seg._start + alt.to + 1, true)
+        else
+            set_cursor(ctx, #ctx.input, false)
+        end
+    end
     ctx:refresh_non_confirmed_composition()
 end
 

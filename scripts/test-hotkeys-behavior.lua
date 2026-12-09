@@ -433,14 +433,17 @@ do
         string.format("column Shift+Tab: expected focus on block left of column (cursor 4) got '%s'",
             tostring(ctx2:get_property("nova_cursor"))))
 
-    -- 聚焦第 1 块，选整词「鬼当」：退出焦点。
+    -- 聚焦第 1 块，选整词「鬼当」：焦点挪到下一块（先放进下一块的第一个字母，记下起点，nova_sentences 出树时挪到块尾）。
     local env3, ctx3 = make_env({ input = "gvdhannqfhzl" })
     ctx3:set_property("nova_tree", column_tree(1))
     ctx3:set_property("nova_cursor", "4")
     tree_keys.func(make_key(string.byte("1"), { alt = true }), env3)
-    check((ctx3:get_property("nova_cursor") or "") == "",
-        string.format("column whole-word choose: expected focus cleared got '%s'",
+    check(ctx3:get_property("nova_cursor") == "5",
+        string.format("column whole-word choose: expected focus moved into next block (cursor 5) got '%s'",
             tostring(ctx3:get_property("nova_cursor"))))
+    check(ctx3:get_property("nova_focus_next") == "4:gvdhannqfhzl",
+        string.format("column whole-word choose: expected nova_focus_next '4:gvdhannqfhzl' got '%s'",
+            tostring(ctx3:get_property("nova_focus_next"))))
 
     -- 聚焦第 1 块，只换第 2 个字「档」：留在这块。
     local env4, ctx4 = make_env({ input = "gvdhannqfhzl" })

@@ -1786,6 +1786,21 @@ local function build_tree(env, tokens, seg, cand, stop, partial)
         context:set_property("nova_tree_groups", table.concat(groups, "\n"))
     end
     choose_by_aux(env, blocks, tokens, offsets)
+    -- 聚焦选完一块后焦点挪到下一块（见 nova_tree_keys 的 choose）：按新树把光标放到从记下的起点开始那块的末尾。只用一次。
+    local focus_next = context:get_property("nova_focus_next") or ""
+    if focus_next ~= "" then
+        context:set_property("nova_focus_next", "")
+        local at, typed = focus_next:match("^(%d+):(.*)$")
+        if typed == context.input then
+            local rel = tonumber(at) - seg._start
+            for _, block in ipairs(blocks) do
+                if offsets[block.first] == rel then
+                    context:set_property("nova_cursor", tostring(seg._start + offsets[block.last] + #tokens[block.last]))
+                    break
+                end
+            end
+        end
+    end
     local focus, cursor_syllable, whole = focused_index(env, blocks, offsets, tokens, seg)
     -- 没打完的音节不算稳定，只在完成音节时加一。
     local grew = not same_input and not partial and stop == seg._end
