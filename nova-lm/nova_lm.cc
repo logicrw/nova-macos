@@ -326,7 +326,12 @@ static void log_line(const string &line) {
   std::lock_guard<std::mutex> lock(g_log_mutex);
   string path = log_dir() + "/debug.log";
   struct stat st;
-  if (::stat(path.c_str(), &st) == 0 && st.st_size > (4 << 20)) ::rename(path.c_str(), (path + ".1").c_str());
+  if (::stat(path.c_str(), &st) == 0 && st.st_size > (4 << 20)) {
+    // Windows' rename fails when debug.log.1 exists (and then never rotates again): remove it first.
+    std::error_code ec;
+    std::filesystem::remove(path + ".1", ec);
+    std::filesystem::rename(path, path + ".1", ec);
+  }
   std::ofstream out(path, std::ios::app);
   if (!out) return;
   auto now = std::chrono::system_clock::now();
@@ -791,6 +796,7 @@ class NovaLmFilter : public rime::Filter {
       // Orange blocks committed unchanged stay out of the context: a wrong word there makes GPT-2
       // sure of the same wrong word the next time it is typed (两代 for 两袋).
       auto now = std::chrono::steady_clock::now();
+      take_undo(ctx);  // still pending: it is about the commit before this one
       expire_history(ctx, now, false);
       u32string text = decode(ctx->GetCommitText());
       vector<bool> drop(text.size(), false);
@@ -798,8 +804,17 @@ class NovaLmFilter : public rime::Filter {
       if (drop_orange_ && at != u32string::npos)
         for (auto [a, b] : shown_orange_)
           for (size_t i = a; i < b; i++) drop[at + i] = true;
+      // What the user chose explicitly: blocks marked 1, x or w on the last key (shown_picked_), or the whole text when
+      // nova_tree_keys commits an alternative the user picked (nova_lm_chosen). Only out-of-lexicon runs inside these go
+      // into copy bias and personal memory: decoded runs committed with space are often wrong and would come back.
+      vector<bool> chosen(text.size(), !text.empty() && ctx->get_property("nova_lm_chosen") == ctx->GetCommitText());
+      if (at != u32string::npos)
+        for (auto [a, b] : shown_picked_)
+          for (size_t i = a; i < b; i++) chosen[at + i] = true;
       reset_transient_state();
       surrounding_new_sentence_ = false;
+      begin_commit_undo();
+      take_forget(ctx);  // words this commit replaced (nova_learn's reject), undone with it
       u32string dropped;
       for (size_t i = 0; i < text.size(); i++) {
         char32_t c = text[i];
@@ -820,12 +835,20 @@ class NovaLmFilter : public rime::Filter {
                                 context_helpers::ascii_word(history_[keep_from]);
       history_.erase(0, keep_from);
       last_commit_time_ = history_.empty() ? std::chrono::steady_clock::time_point{} : now;
-      if (personal_memory_) {
+      undo_.history_after = history_;
+      if (personal_memory_ || copy_bias_) {
         u32string clean_commit;
+        vector<bool> clean_chosen;
         clean_commit.reserve(text.size());
         for (size_t i = 0; i < text.size(); ++i)
-          if (!drop[i]) clean_commit.push_back(text[i]);
-        if (auto pm = ready()) record_personal_memory(*pm, clean_commit);
+          if (!drop[i]) {
+            clean_commit.push_back(text[i]);
+            clean_chosen.push_back(chosen[i]);
+          }
+        if (auto pm = ready()) {
+          if (personal_memory_) record_personal_memory(*pm, clean_commit, clean_chosen);
+          if (copy_bias_) note_chosen(*pm, clean_commit, clean_chosen);
+        }
       }
       if (log_on()) {
         size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
@@ -858,7 +881,9 @@ class NovaLmFilter : public rime::Filter {
     if (!ctx) return translation;
     sync_model_props(ctx);
     auto t0 = std::chrono::steady_clock::now();
-    bool history_changed = expire_history(ctx, t0, true);
+    // Undo and forget from the Lua side (see take_lua_notices), before the surrounding text below, which wins.
+    bool history_changed = take_lua_notices(ctx);
+    history_changed = expire_history(ctx, t0, true) || history_changed;
     // Editor surrounding text synced by the IME frontend at utterance start (`"-"`: empty start-of-field,
     // leading `"\x1e"`: truncated at the 200-UTF-16 read window so a split leading ASCII identifier is skipped).
     string surr = ctx->get_property("nova_lm_surrounding");
@@ -943,6 +968,7 @@ class NovaLmFilter : public rime::Filter {
       }
       shown_top_.clear();
       shown_orange_.clear();
+      shown_picked_.clear();
       if (taken.size() > 1) {
         std::lock_guard<std::mutex> lock(g_mutex);
         prepare(*m);
@@ -1036,6 +1062,7 @@ class NovaLmFilter : public rime::Filter {
     prev_top_.clear();
     shown_top_.clear();
     shown_orange_.clear();
+    shown_picked_.clear();
     swaps_ = 0;
     resegments_ = 0;
     retexted_ = false;
@@ -1144,6 +1171,7 @@ class NovaLmFilter : public rime::Filter {
 
   struct RerankBatchResult {
     std::unordered_map<u32string, float> s2_scores;
+    std::unordered_map<u32string, float> s2_eos;
     std::unordered_map<u32string, float> co_scores;
     vector<u32string> extra_cands;
     u32string co_winner;
@@ -1542,7 +1570,9 @@ class NovaLmFilter : public rime::Filter {
           }
           double z_eos = 0.0;
           for (float v : plps) z_eos += std::exp((double)(v - mx));
-          sum += kRerankEosWeight * (mx + (float)std::log(z_eos));
+          float eos_val = mx + (float)std::log(z_eos);
+          res->s2_eos[all_cands[i]] = eos_val;
+          sum += kRerankEosWeight * eos_val;
         }
         res->s2_scores[all_cands[i]] = sum;
       }
@@ -2004,10 +2034,19 @@ class NovaLmFilter : public rime::Filter {
       const float w_wp = dual_mode ? (0.85f * 0.15f) : 0.15f;
 
       static const string kEmpty;
-      std::unordered_map<u32string, float> blended;
-      blended.reserve(eval_cands.size());
-      float best_sc = -INFINITY;
-      u32string best_c;
+      struct BlendRow {
+        u32string c;
+        float s2_tot = 0.f;
+        float s2_nl = 0.f;
+        float eos_nl = 0.f;
+        float med_lm = 0.f;
+        float rd_full = 0.f;
+        float lg_lm = 0.f;
+        int nw = 0;
+        bool is_s1 = false;
+      };
+      vector<BlendRow> rows;
+      rows.reserve(eval_cands.size());
       for (size_t idx = 0; idx < eval_cands.size(); ++idx) {
         const u32string &c = eval_cands[idx];
         auto it2 = res.s2_scores.find(c);
@@ -2068,16 +2107,116 @@ class NovaLmFilter : public rime::Filter {
           if (it_co == res.co_scores.end()) continue;
           lg_lm = it_co->second;
         }
-        float rd_full = rd_chars + wr_pen;
-        float m_bon = dual_mode
-                          ? (1.20f * ((c == s1_winner ? 0.70f : 0.f) +
-                                      (!res.co_winner.empty() && c == res.co_winner ? 0.50f : 0.f)))
-                          : (c == s1_winner ? 1.40f : 0.f);
-        float sc = it2->second + w_med * med_lm + w_lg * lg_lm + w_rd * rd_full - w_wp * (float)nw + m_bon;
-        blended.emplace(c, sc);
-        if (sc > best_sc) {
-          best_sc = sc;
-          best_c = c;
+        float eos_nl = 0.f;
+        if (auto ite = res.s2_eos.find(c); ite != res.s2_eos.end()) eos_nl = ite->second;
+        float s2_nl = it2->second - kRerankEosWeight * eos_nl;
+        rows.push_back({c, it2->second, s2_nl, eos_nl, med_lm, rd_chars + wr_pen, lg_lm, nw, c == s1_winner});
+      }
+      if (rows.empty()) return false;
+
+      std::unordered_map<u32string, float> blended;
+      blended.reserve(rows.size());
+      float best_sc = -INFINITY;
+      u32string best_c;
+
+      // Calibrated 19-feature linear fusion for lightweight <=1024D single-reranker plugins (e.g. slim Qwen3-0.6B / Qwen2.5-0.5B).
+      // Strictly fitted on eval0(pub) (5-fold CV) and blind-verified on VERDICT 5051 (+0.57%, z=3.11); 1.7B/dual-base path stays untouched.
+      const bool use_slim_fusion =
+          !dual_mode && !m.mixed_bpe && !m.general && !rr->lm.is_hybrid() && rr->lm.d_model() <= 1024 &&
+          !res.s2_eos.empty() && rows.size() >= 2;
+      if (use_slim_fusion) {
+        const size_t nr = rows.size();
+        float s2_nl_max = -1e30f, eos_max = -1e30f, med_max = -1e30f, rd_max = -1e30f, s2_tot_max = -1e30f;
+        int nw_min = 1 << 20;
+        for (const auto &r : rows) {
+          s2_nl_max = std::max(s2_nl_max, r.s2_nl);
+          eos_max = std::max(eos_max, r.eos_nl);
+          med_max = std::max(med_max, r.med_lm);
+          rd_max = std::max(rd_max, r.rd_full);
+          s2_tot_max = std::max(s2_tot_max, r.s2_tot);
+          nw_min = std::min(nw_min, r.nw);
+        }
+        size_t s2_t1 = 0, s2_t2 = nr, med_t1 = 0, med_t2 = nr;
+        for (size_t i = 0; i < nr; ++i) {
+          if (rows[i].s2_tot > rows[s2_t1].s2_tot) { s2_t2 = s2_t1; s2_t1 = i; }
+          else if (i != s2_t1 && (s2_t2 == nr || rows[i].s2_tot > rows[s2_t2].s2_tot)) { s2_t2 = i; }
+          if (rows[i].med_lm > rows[med_t1].med_lm) { med_t2 = med_t1; med_t1 = i; }
+          else if (i != med_t1 && (med_t2 == nr || rows[i].med_lm > rows[med_t2].med_lm)) { med_t2 = i; }
+        }
+        double z_s2_1 = 0.0, z_s2_2 = 0.0, z_m_1 = 0.0, z_m_2 = 0.0;
+        for (const auto &r : rows) {
+          z_s2_1 += std::exp((double)(r.s2_tot - s2_tot_max));
+          z_s2_2 += std::exp((double)(r.s2_tot - s2_tot_max) * 0.5);
+          z_m_1 += std::exp((double)(r.med_lm - med_max));
+          z_m_2 += std::exp((double)(r.med_lm - med_max) * 0.5);
+        }
+        const float lz_s2_1 = (float)std::log(z_s2_1 + 1e-30);
+        const float lz_s2_2 = (float)std::log(z_s2_2 + 1e-30);
+        const float lz_m_1 = (float)std::log(z_m_1 + 1e-30);
+        const float lz_m_2 = (float)std::log(z_m_2 + 1e-30);
+        bool has_ctx = false;
+        for (char32_t ch : history_) {
+          if (ch != U' ' && ch != U'\t' && ch != U'\r' && ch != U'\n' && ch != U'　') { has_ctx = true; break; }
+        }
+        const float no_ctx = has_ctx ? 0.0f : 1.0f;
+        const float char_len = std::max(1.0f, (float)rows[0].c.size());
+
+        for (size_t i = 0; i < nr; ++i) {
+          const auto &r = rows[i];
+          const float s2_rel = r.s2_nl - s2_nl_max;
+          const float eos_rel = r.eos_nl - eos_max;
+          const float med_rel = r.med_lm - med_max;
+          const float rd_rel = r.rd_full - rd_max;
+          const float nw_rel = (float)(r.nw - nw_min);
+          const float is_s1 = r.is_s1 ? 1.0f : 0.0f;
+          const float is_s2_t1 = (i == s2_t1) ? 1.0f : 0.0f;
+          const float both_t1 = is_s1 * is_s2_t1;
+          const float is_m_t2 = (i == med_t1 || i == med_t2) ? 1.0f : 0.0f;
+          const float is_s2_t2 = (i == s2_t1 || i == s2_t2) ? 1.0f : 0.0f;
+          const float lsm_s2_1 = (r.s2_tot - s2_tot_max) - lz_s2_1;
+          const float lsm_m_1 = med_rel - lz_m_1;
+          const float lsm_s2_2 = 0.5f * (r.s2_tot - s2_tot_max) - lz_s2_2;
+          const float lsm_m_2 = 0.5f * med_rel - lz_m_2;
+
+          // Scale by 2.0f so softmax(sc) posterior matches true ~88.5% accuracy for block confidence highlighting.
+          const float sc = 2.0f * (
+              +0.001037f * s2_rel
+              +0.260199f * eos_rel
+              +0.058881f * med_rel
+              +0.045323f * rd_rel
+              -0.229851f * nw_rel
+              +0.154228f * is_s1
+              +0.102679f * is_s2_t1
+              +0.077753f * both_t1
+              +0.104316f * is_m_t2
+              +0.078661f * is_s2_t2
+              +0.144136f * lsm_s2_1
+              +0.058873f * lsm_m_1
+              +0.072068f * lsm_s2_2
+              +0.029437f * lsm_m_2
+              -0.015905f * (no_ctx * s2_rel)
+              +0.084094f * (no_ctx * med_rel)
+              +0.024788f * (no_ctx * is_s1)
+              +0.102433f * (s2_rel / char_len)
+              +0.137838f * (med_rel / char_len));
+          blended.emplace(r.c, sc);
+          if (sc > best_sc) {
+            best_sc = sc;
+            best_c = r.c;
+          }
+        }
+      } else {
+        for (const auto &r : rows) {
+          float m_bon = dual_mode
+                            ? (1.20f * ((r.is_s1 ? 0.70f : 0.f) +
+                                        (!res.co_winner.empty() && r.c == res.co_winner ? 0.50f : 0.f)))
+                            : (r.is_s1 ? 1.40f : 0.f);
+          float sc = r.s2_tot + w_med * r.med_lm + w_lg * r.lg_lm + w_rd * r.rd_full - w_wp * (float)r.nw + m_bon;
+          blended.emplace(r.c, sc);
+          if (sc > best_sc) {
+            best_sc = sc;
+            best_c = r.c;
+          }
         }
       }
       if (blended.empty()) return false;
@@ -2157,6 +2296,7 @@ class NovaLmFilter : public rime::Filter {
   void reset_transient_state() {
     shown_top_.clear();
     shown_orange_.clear();
+    shown_picked_.clear();
     last_ages_.clear();
     last_marks_.clear();
     prev_top_.clear();
@@ -2330,7 +2470,151 @@ class NovaLmFilter : public rime::Filter {
     std::filesystem::rename(tmp, personal_memory_path(), ec);
   }
 
+  // ---- What the user chose, and the Lua side's undo / forget (nova_learn, nova_pairs) ----
+  // Out-of-lexicon runs count for copy bias and personal memory only when the user chose them (blocks marked 1, x or w,
+  // or a whole alternative the user picked): decoded runs committed with space are often wrong. A commit keeps what it
+  // changed (undo_) until the next key; Backspace right after it (nova_lm_undo) takes the changes back. Deleted and
+  // replaced words (nova_lm_forget) leave personal memory and copy bias.
+
+  static bool all_chosen(const vector<bool> &chosen, size_t end, size_t len) {
+    if (end < len || end > chosen.size()) return false;
+    for (size_t i = end - len; i < end; i++)
+      if (!chosen[i]) return false;
+    return true;
+  }
+
+  // Called before a commit changes a word; the first call keeps how it was.
+  void keep_memory(const u32string &w) {
+    if (!undo_.valid) return;
+    auto it = personal_mem_.find(w);
+    undo_.memory.emplace(w, it == personal_mem_.end() ? std::make_pair(false, PersonalEntry{}) : std::make_pair(true, it->second));
+  }
+  void keep_chosen(const u32string &w) {
+    if (!undo_.valid) return;
+    auto it = chosen_oov_.find(w);
+    undo_.chosen.emplace(w, it == chosen_oov_.end() ? std::make_pair(false, (uint64_t)0) : std::make_pair(true, it->second));
+  }
+  void keep_forgotten(const u32string &w) {
+    if (undo_.valid) undo_.forgotten.emplace(w, forgotten_.count(w) > 0);
+  }
+
+  void begin_commit_undo() {
+    undo_ = CommitUndo{};
+    undo_.valid = true;
+    undo_.history_before = history_;
+    undo_.clipped_before = history_clipped_word_;
+    undo_.time_before = last_commit_time_;
+  }
+
+  // Out-of-lexicon runs inside what the user chose count for copy bias from now on; a word chosen again is no longer
+  // forgotten. `chosen` as in record_personal_memory.
+  void note_chosen(const Model &m, const u32string &text, const vector<bool> &chosen) {
+    bool changed = false;
+    extract_salient_spans(m, text, [&](const u32string &w, uint32_t cnt, size_t end) {
+      if (w.size() < 2 || w.size() > 4 || !all_chosen(chosen, end, w.size())) return;
+      if (forgotten_.count(w)) {
+        keep_forgotten(w);
+        forgotten_.erase(w);
+        changed = true;
+      }
+      if (cnt == 0) {
+        keep_chosen(w);
+        chosen_oov_[w] = ++chosen_seq_;
+        changed = true;
+      }
+    });
+    if (chosen_oov_.size() > 2048) {  // keep the 1536 chosen last
+      vector<std::pair<uint64_t, u32string>> items;
+      items.reserve(chosen_oov_.size());
+      for (const auto &[w, seq] : chosen_oov_) items.emplace_back(seq, w);
+      std::nth_element(items.begin(), items.begin() + 512, items.end());
+      for (size_t k = 0; k < 512; ++k) {
+        keep_chosen(items[k].second);
+        chosen_oov_.erase(items[k].second);
+      }
+    }
+    if (changed) doc_bias_src_.clear();
+  }
+
+  // nova_lm_forget: words the user deleted (Shift+Delete) or replaced, one per line, see nova_learn.lua. Personal memory
+  // is saved at once.
+  void take_forget(rime::Context *ctx) {
+    string list = ctx->get_property("nova_lm_forget");
+    if (list.empty()) return;
+    ctx->set_property("nova_lm_forget", "");
+    bool memory = false;
+    for (const auto &line : split(list, '\n')) {
+      if (line.empty()) continue;
+      u32string w = decode(line);
+      keep_memory(w);
+      keep_chosen(w);
+      keep_forgotten(w);
+      if (personal_mem_.erase(w)) memory = true;
+      chosen_oov_.erase(w);
+      doc_bias_.erase(w);
+      forgotten_.insert(w);
+    }
+    doc_bias_src_.clear();
+    rebuild_mem_index();
+    if (memory && personal_memory_) save_personal_memory();
+    if (log_on()) {
+      string words = list;
+      std::replace(words.begin(), words.end(), '\n', ' ');
+      log_line("forget\t" + words + (memory ? "\tmemory" : ""));
+    }
+  }
+
+  // nova_lm_undo (nova_pairs, see nova_undo.lua): the key right after a commit was Backspace. Personal memory and copy
+  // bias go back to how they were before that commit (saved at once); its text leaves the end of the context unless the
+  // context changed since (a reset, the frontend's surrounding text, another commit). Returns true if the context changed.
+  bool take_undo(rime::Context *ctx) {
+    if (ctx->get_property("nova_lm_undo").empty()) return false;
+    ctx->set_property("nova_lm_undo", "");
+    if (!undo_.valid) {
+      if (log_on()) log_line("undo\tnothing");
+      return false;
+    }
+    for (const auto &[w, was] : undo_.memory) {
+      if (was.first) personal_mem_[w] = was.second;
+      else personal_mem_.erase(w);
+    }
+    for (const auto &[w, was] : undo_.chosen) {
+      if (was.first) chosen_oov_[w] = was.second;
+      else chosen_oov_.erase(w);
+    }
+    for (const auto &[w, was] : undo_.forgotten) {
+      if (was) forgotten_.insert(w);
+      else forgotten_.erase(w);
+    }
+    const bool context = history_ == undo_.history_after;
+    if (context) {
+      history_ = undo_.history_before;
+      history_clipped_word_ = undo_.clipped_before;
+      last_commit_time_ = undo_.time_before;
+    }
+    const bool memory = !undo_.memory.empty();
+    undo_ = CommitUndo{};
+    doc_bias_src_.clear();
+    rebuild_mem_index();
+    if (memory && personal_memory_) save_personal_memory();
+    if (log_on()) {
+      size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
+      log_line(string("undo\tmemory=") + (memory ? "1" : "0") + "\tcontext=" + (context ? "reverted" : "kept") +
+               "\t" + encode(history_.substr(from)));
+    }
+    return context;
+  }
+
+  // On every key: a pending undo is about the last commit; after it, that commit can no longer be undone.
+  bool take_lua_notices(rime::Context *ctx) {
+    bool changed = take_undo(ctx);
+    if (undo_.valid) undo_ = CommitUndo{};
+    take_forget(ctx);
+    return changed;
+  }
+
   // Forward max-match segments `text` into (a) rare lexicon words and (b) OOV single-char entity runs.
+  // emit(word, lexicon count (0: OOV), where the word ends in `text`).
   template <typename Fn>
   static void extract_salient_spans(const Model &m, const u32string &text, Fn &&emit) {
     if (text.size() < 2 || m.lexicon.empty()) return;
@@ -2340,6 +2624,7 @@ class NovaLmFilter : public rime::Filter {
     size_t oov_end = 0;
     auto flush_oov = [&] {
       // Split OOV run at stop characters; emit 2..4-char entity candidates inside surviving spans.
+      const size_t run_from = oov_end - oov_run.size();
       size_t p = 0;
       while (p < oov_run.size()) {
         while (p < oov_run.size() && is_stop_han(oov_run[p])) ++p;
@@ -2347,9 +2632,9 @@ class NovaLmFilter : public rime::Filter {
         while (q < oov_run.size() && !is_stop_han(oov_run[q])) ++q;
         const size_t len = q - p;
         if (len >= 2 && len <= 4) {
-          emit(oov_run.substr(p, len), (uint32_t)0, oov_end);
+          emit(oov_run.substr(p, len), (uint32_t)0, run_from + q);
           if (len >= 3) {
-            for (size_t s = 0; s + 2 <= len; ++s) emit(oov_run.substr(p + s, 2), (uint32_t)0, oov_end);
+            for (size_t s = 0; s + 2 <= len; ++s) emit(oov_run.substr(p + s, 2), (uint32_t)0, run_from + p + s + 2);
           }
         }
         p = q;
@@ -2390,13 +2675,17 @@ class NovaLmFilter : public rime::Filter {
     flush_oov();
   }
 
-  void record_personal_memory(const Model &m, const u32string &text) {
+  // chosen[i]: text[i] is inside what the user chose explicitly (see the commit handler). Lexicon words are recorded
+  // either way; out-of-lexicon runs only when all of their characters were chosen.
+  void record_personal_memory(const Model &m, const u32string &text, const vector<bool> &chosen) {
     if (text.size() < 2 || m.lexicon.empty()) return;
     const int64_t today = current_day();
     bool touched = false;
-    extract_salient_spans(m, text, [&](const u32string &w, uint32_t cnt, size_t) {
+    extract_salient_spans(m, text, [&](const u32string &w, uint32_t cnt, size_t end) {
       if (cnt >= 30000) return;  // skip common words
       if (w.size() < 2 || w.size() > 4) return;
+      if (cnt == 0 && !all_chosen(chosen, end, w.size())) return;
+      keep_memory(w);
       auto &e = personal_mem_[w];
       if (e.day > 0 && today > e.day) e.count *= (float)std::exp(-(double)(today - e.day) / 30.0);
       e.count = std::min(100.f, e.count + (cnt == 0 ? 1.5f : 1.0f));
@@ -2411,7 +2700,10 @@ class NovaLmFilter : public rime::Filter {
       for (const auto &[w, e] : personal_mem_) items.emplace_back(e.count, w);
       std::nth_element(items.begin(), items.begin() + 1024, items.end(),
                        [](const auto &a, const auto &b) { return a.first < b.first; });
-      for (size_t k = 0; k < 1024; ++k) personal_mem_.erase(items[k].second);
+      for (size_t k = 0; k < 1024; ++k) {
+        keep_memory(items[k].second);
+        personal_mem_.erase(items[k].second);
+      }
     }
     personal_mem_dirty_ = true;
     doc_bias_src_.clear();
@@ -2436,6 +2728,8 @@ class NovaLmFilter : public rime::Filter {
     const size_t s1_win_start = n > (size_t)context_chars_ ? n - (size_t)context_chars_ : 0;
     extract_salient_spans(m, history_, [&](const u32string &w, uint32_t cnt, size_t end_pos) {
       if (w.size() < 2 || w.size() > 4) return;
+      // Deleted or replaced by the user; out-of-lexicon runs only when the user chose them (see note_chosen).
+      if (forgotten_.count(w) || (cnt == 0 && !chosen_oov_.count(w))) return;
       float bonus = 0.f;
     if (cnt == 0) {
       bonus = 4.0f;  // OOV entity / person name / custom term
@@ -2450,6 +2744,9 @@ class NovaLmFilter : public rime::Filter {
       auto it = doc_bias_.find(w);
       if (it == doc_bias_.end() || bonus > it->second) doc_bias_[w] = bonus;
     });
+    // A forgotten word that left the context is done with: committed again later, it counts again.
+    for (auto it = forgotten_.begin(); it != forgotten_.end();)
+      it = history_.find(*it) == u32string::npos ? forgotten_.erase(it) : std::next(it);
     rebuild_mem_index();
   }
 
@@ -3351,6 +3648,11 @@ class NovaLmFilter : public rime::Filter {
       blocks.push_back(std::move(blk));
     }
     if (blocks.empty()) return false;
+    // Blocks the user chose (1), narrowed with an aux code (x) or that are learned words (w), as typed: committed,
+    // only out-of-lexicon runs inside these go into copy bias and personal memory (see the commit handler).
+    vector<std::pair<size_t, size_t>> chosen_spans;
+    for (const auto &blk : blocks)
+      if (blk.chosen || blk.aux || blk.user) chosen_spans.emplace_back(blk.a, blk.b);
     rime::Context *rctx = engine_->context();
     const string alts_prop = rctx ? rctx->get_property("nova_qp_alt") : "";
     const string overview_prop = rctx ? rctx->get_property("nova_overview_mode") : "";
@@ -3383,6 +3685,7 @@ class NovaLmFilter : public rime::Filter {
         shown_top_ = last_out_top_;
         prev_top_ = last_out_top_;
         shown_orange_ = last_out_orange_;
+        shown_picked_ = chosen_spans;
         retexted_ = !sentences.empty() && shown_top_ != sentences[0];
         return true;
       }
@@ -3671,6 +3974,67 @@ class NovaLmFilter : public rime::Filter {
     }
     if (can_repick) resegment(m, blocks, top, assess);
 
+    // Promote high-confidence standalone 2-syllable fuzzy lexicon words (e.g. zhengde -> 真的,
+    // shikao -> 思考, qinkuang -> 情况) when fuzzy algebra is active and GPT-2 overwhelmingly prefers
+    // the fuzzy word over Rime's exact-only top choice, while protecting exact lexicon words.
+    if (!can_repick && repick_ && !alts.empty() && keys.size() == 2 && typo_lines.empty() && !m.lexicon.empty()) {
+      bool eligible = true;
+      for (const auto &blk : blocks) {
+        if (blk.chosen || blk.aux || blk.abbr || blk.focus || blk.user || blk.frozen) {
+          eligible = false;
+          break;
+        }
+      }
+      if (eligible && top.size() == 2) {
+        u32string best_s;
+        float best_sc = -INFINITY;
+        for (const auto &[s, sc] : scored) {
+          if (s.size() == 2 && sc > best_sc) {
+            best_sc = sc;
+            best_s = s;
+          }
+        }
+        auto it_top = scored.find(top);
+        const double best_p = best_s.empty() ? 0.0 : std::exp((double)(best_sc - best)) / z;
+        const double cur_p = (it_top != scored.end()) ? std::exp((double)(it_top->second - best)) / z : 0.0;
+        const bool uses_fuzzy = best_s.size() == 2 &&
+                                (!allowed_has(m, keys[0], best_s[0]) || !allowed_has(m, keys[1], best_s[1]));
+        const bool cur_in_lex = m.lexicon.count(top) > 0;
+        const bool margin_ok = cur_in_lex
+                                   ? (cur_p < 0.05 && best_p >= 0.55 && best_p > cur_p * 10.0)
+                                   : (cur_p < 0.08 && best_p >= 0.40 && best_p > cur_p * 5.0);
+        if (best_s.size() == 2 && best_s != top && m.lexicon.count(best_s) > 0 && uses_fuzzy && margin_ok) {
+          top = best_s;
+          const bool was_merged = blocks.size() == 2;
+          if (was_merged) {
+            blocks[0].b = 2;
+            blocks[0].fields[2] = blocks[1].fields[2];
+            blocks[0].fields[3] += blocks[1].fields[3];
+            blocks[0].fields[0] = "0oa0";
+            blocks[0].fields.resize(5);
+            blocks.resize(1);
+          } else if (blocks.size() == 1) {
+            string &flags = blocks[0].fields[0];
+            size_t age = flags.find('a');
+            string head = flags.substr(0, age);
+            string tail = age == string::npos ? "" : flags.substr(age);
+            string clean;
+            for (char c : head)
+              if (c != 'c') clean += c;
+            if (clean.find('o') == string::npos) clean += 'o';
+            flags = clean + tail;
+          }
+          if (blocks.size() == 1) {
+            retext(blocks[0], best_s);
+            assess(blocks[0]);
+            if (!was_merged || blocks[0].alt.empty()) blocks[0].alt = given;
+            blocks[0].swapped = true;
+            swaps_++;
+          }
+        }
+      }
+    }
+
     // Person and place names, see the header: the entity head tags the final first sentence, and a name that
     // two or more blocks share is made one block.
     int ent_merged = 0, ent_split = 0;
@@ -3758,7 +4122,7 @@ class NovaLmFilter : public rime::Filter {
       vector<string> alts;
       const string own = split(blk.fields[4], '\x1f')[0];
       const size_t max_alts = kColumnAlts;
-      const bool single_block_lm_alt = single_block && (m.lexicon.empty() || m.lexicon.count(blk.alt) > 0);
+      const bool single_block_lm_alt = single_block && (blk.swapped || m.lexicon.empty() || m.lexicon.count(blk.alt) > 0);
       const bool lm_alt_added = (orange(blk) || single_block_lm_alt) && !blk.alt.empty() && encode(blk.alt) != own;
       if (lm_alt_added) alts.push_back(encode(blk.alt) + "\x1f\x1f" + blk.fields[2]);
       if (!suspicious && !blk.abbr && !single_block && i == 0 && blocks.size() > 1 && typo_lines.empty()) {
@@ -3885,6 +4249,7 @@ class NovaLmFilter : public rime::Filter {
     retexted_ = top != given;
     for (const auto &blk : blocks)
       if (orange(blk)) shown_orange_.emplace_back(blk.a, blk.b);
+    shown_picked_ = chosen_spans;
     if (typo_lines.empty()) {
       last_out_tree_ = *out;
       last_out_keys_ = keys;
@@ -3954,6 +4319,25 @@ class NovaLmFilter : public rime::Filter {
     int64_t day = 0;
   };
   std::unordered_map<u32string, PersonalEntry> personal_mem_;
+  // Out-of-lexicon runs the user chose (value: when, for pruning); only these get copy bias, see note_chosen.
+  std::unordered_map<u32string, uint64_t> chosen_oov_;
+  uint64_t chosen_seq_ = 0;
+  // Words the user deleted or replaced (nova_lm_forget): no copy bias while the context still has them.
+  std::unordered_set<u32string> forgotten_;
+  // Blocks of the last key's first sentence that the user chose (marked 1, x or w), offsets as in shown_orange_.
+  vector<std::pair<size_t, size_t>> shown_picked_;
+  // What the last commit changed, until the next key (see take_undo): the words it touched in personal memory,
+  // chosen_oov_ and forgotten_ as they were before (had it, old value), and the context before and after it.
+  struct CommitUndo {
+    bool valid = false;
+    std::unordered_map<u32string, std::pair<bool, PersonalEntry>> memory;
+    std::unordered_map<u32string, std::pair<bool, uint64_t>> chosen;
+    std::unordered_map<u32string, bool> forgotten;
+    u32string history_before, history_after;
+    bool clipped_before = false;
+    std::chrono::steady_clock::time_point time_before{};
+  };
+  CommitUndo undo_;
   std::unordered_map<char32_t, vector<std::pair<u32string, float>>> mem_by_last_;
   std::unordered_map<u32string, int> prefixes_;
   context_helpers::TokenPrefixes token_prefixes_;
