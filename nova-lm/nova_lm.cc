@@ -997,7 +997,17 @@ class NovaLmFilter : public rime::Filter {
       // What the user chose explicitly: blocks marked 1, x or w on the last key (shown_picked_), or the whole text when
       // nova_tree_keys commits an alternative the user picked (nova_lm_chosen). Only out-of-lexicon runs inside these go
       // into copy bias and personal memory: decoded runs committed with space are often wrong and would come back.
-      vector<bool> chosen(text.size(), !text.empty() && ctx->get_property("nova_lm_chosen") == ctx->GetCommitText());
+      // 标点暂存：上屏文字 = 已暂存的前文 + 这一句；整句选中只看这一句。暂存随这次上屏进 history_，不再另接。
+      const string commit_all = ctx->GetCommitText();
+      const string pend = ctx->get_property("nova_pending_prefix");
+      const bool has_pend = !pend.empty() && commit_all.compare(0, pend.size(), pend) == 0;
+      const size_t own_from = has_pend ? decode(pend).size() : 0;
+      const bool picked_whole = ctx->get_property("nova_lm_chosen") == (has_pend ? commit_all.substr(pend.size()) : commit_all);
+      vector<bool> chosen(text.size(), false);
+      if (picked_whole)
+        for (size_t i = own_from; i < text.size(); i++) chosen[i] = true;
+      pending_prefix_.clear();
+      pending_u32_.clear();
       if (at != u32string::npos)
         for (auto [a, b] : shown_picked_)
           for (size_t i = a; i < b; i++) chosen[at + i] = true;
@@ -1103,6 +1113,13 @@ class NovaLmFilter : public rime::Filter {
         size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
         log_line("surrounding\tchars=" + std::to_string(history_.size()) + "\tcontext=" + encode(history_.substr(from)));
       }
+    }
+    // 标点暂存（nova_pending_punctuation.lua）：已暂存、还没上屏的前几句接在上文后面，模型按整段上文打分。
+    if (string pending = ctx->get_property("nova_pending_prefix"); pending != pending_prefix_) {
+      pending_prefix_ = std::move(pending);
+      pending_u32_ = context_helpers::normalize_history(decode(pending_prefix_));
+      reset_transient_state();
+      history_changed = true;
     }
     if (string app = ctx->get_property("nova_lm_app"); !app.empty() && app != app_id_) {
       app_id_ = std::move(app);
@@ -2583,16 +2600,16 @@ class NovaLmFilter : public rime::Filter {
     size_t budget = (size_t)std::max(0, std::min(m.lm.max_pos(), 2048) - 129);
     if (m.bpe_v3) {
       for (int t : m.nl_toks) want.push_back(t);
-      u32string trimmed = history_;
+      u32string trimmed = context_text();
       while (!trimmed.empty() && trimmed.back() == U' ') trimmed.pop_back();
       size_t bpe_chars = std::max(chars, (size_t)180);
       auto ids = context_helpers::context_tokens(m.tok, trimmed, bpe_chars, budget, history_clipped_word_);
       want.insert(want.end(), ids.begin(), ids.end());
     } else if (m.general || m.mixed_bpe) {
-      auto ids = context_helpers::context_tokens(m.tok, history_, chars, budget, history_clipped_word_);
+      auto ids = context_helpers::context_tokens(m.tok, context_text(), chars, budget, history_clipped_word_);
       want.insert(want.end(), ids.begin(), ids.end());
     } else {
-      auto text = context_helpers::trailing_history(history_, std::min(chars, budget), false);
+      auto text = context_helpers::trailing_history(context_text(), std::min(chars, budget), false);
       for (char32_t c : text) want.push_back(token(m, c));
     }
     if (m.lm.has_pinyin_cond() && pinyin_keys && !pinyin_keys->empty()) {
@@ -4416,7 +4433,7 @@ class NovaLmFilter : public rime::Filter {
     // before, not cleared by nova_lm_reset or context_timeout) GPT-2 repicks as usual: on nova-eval, the last
     // 1/2 characters of a sentence typed after the text before them are right 94.9%/99.0% with the repick,
     // 50.5%/90.9% without; with no context, skipping it is better (single characters 68.0% -> 73.6%).
-    const bool can_repick = repick_ && ((int)keys.size() >= repick_min_syllables_ || (!history_.empty() && !surrounding_new_sentence_));
+    const bool can_repick = repick_ && ((int)keys.size() >= repick_min_syllables_ || (!history_.empty() && !surrounding_new_sentence_) || !pending_u32_.empty());
     // 的/地/得, see the header. `recent` are the places still open to GPT-2.
     vector<std::pair<size_t, Block *>> recent;
     if (can_repick && de_margin_ >= 0)
@@ -5038,6 +5055,10 @@ class NovaLmFilter : public rime::Filter {
   size_t last_syllables_ = 0;
   rime::connection commit_;
   u32string history_;
+  // 标点暂存的前文（属性 nova_pending_prefix，原样和规整后各一份）；上屏时随整段一起进 history_。
+  string pending_prefix_;
+  u32string pending_u32_;
+  u32string context_text() const { return pending_u32_.empty() ? history_ : history_ + pending_u32_; }
   std::chrono::steady_clock::time_point last_commit_time_{};
   // The first sentence of the last key and its orange blocks (offsets into it), for the commit.
   u32string shown_top_;

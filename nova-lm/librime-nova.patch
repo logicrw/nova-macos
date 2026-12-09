@@ -176,7 +176,7 @@ index 428f19e..9c1888d 100644
    RIME_DLL string GetDebugText() const;
    // Returns text of the last segment before the given position.
 diff --git a/src/rime/context.cc b/src/rime/context.cc
-index ec840a3..9a6118c 100644
+index ec840a3..d990c4c 100644
 --- a/src/rime/context.cc
 +++ b/src/rime/context.cc
 @@ -15,9 +15,64 @@ namespace rime {
@@ -244,31 +244,56 @@ index ec840a3..9a6118c 100644
    // notify the engine and interesting components
    commit_notifier_(this);
    // start over
-@@ -28,6 +83,11 @@ bool Context::Commit() {
+@@ -28,7 +83,13 @@ bool Context::Commit() {
  string Context::GetCommitText() const {
    if (get_option("dumb"))
      return string();
+-  return composition_.GetCommitText();
++  const string prefix = get_property("nova_pending_prefix");
 +  const string& comp_input = composition_.input();
 +  if (input_.compare(0, comp_input.size(), comp_input) == 0) {
 +    if (auto raw_span = GetRawSpan())
-+      return composition_.GetCommitText(raw_span);
++      return prefix + composition_.GetCommitText(raw_span);
 +  }
-   return composition_.GetCommitText();
++  return prefix + composition_.GetCommitText();
  }
  
-@@ -41,7 +101,12 @@ string Context::GetSoftCursor() const {
+ string Context::GetScriptText() const {
+@@ -41,12 +102,24 @@ string Context::GetSoftCursor() const {
    return get_option("soft_cursor") ? kCaretSymbol : string();
  }
  
 +// Nova：未转换的输入按 nova_qp_raw/nova_qp_map 换回打的字母，面板和应用内嵌显示
 +// 都看不到内部编码（nova-windows#9）。候选自己的 preedit 由 lua/nova_raw_preedit.lua 换。
  Preedit Context::GetPreedit() const {
-+  if (auto raw_span = GetRawSpan())
-+    return composition_.GetPreedit(input_, caret_pos_, GetSoftCursor(),
-+                                   raw_span);
-   return composition_.GetPreedit(input_, caret_pos_, GetSoftCursor());
+-  return composition_.GetPreedit(input_, caret_pos_, GetSoftCursor());
++  auto preedit = composition_.GetPreedit(input_, caret_pos_, GetSoftCursor(),
++                                         GetRawSpan());
++  const string prefix = get_property("nova_pending_prefix");
++  if (!prefix.empty()) {
++    preedit.text.insert(0, prefix);
++    preedit.caret_pos += prefix.size();
++    preedit.sel_start += prefix.size();
++    preedit.sel_end += prefix.size();
++  }
++  return preedit;
+ }
+
+ bool Context::IsComposing() const {
+-  return !input_.empty() || !composition_.empty();
++  return !input_.empty() || !composition_.empty() ||
++         !get_property("nova_pending_prefix").empty();
+ }
+
+ bool Context::HasMenu() const {
+@@ -104,6 +177,7 @@ bool Context::DeleteInput(size_t len) {
  }
  
+ void Context::Clear() {
++  properties_.erase("nova_pending_prefix");
+   input_.clear();
+   caret_pos_ = 0;
+   composition_.clear();
 diff --git a/src/rime/context.h b/src/rime/context.h
 index d526130..780d9f8 100644
 --- a/src/rime/context.h
@@ -283,14 +308,30 @@ index d526130..780d9f8 100644
    bool HasMenu() const;
    an<Candidate> GetSelectedCandidate() const;
 diff --git a/src/rime/engine.cc b/src/rime/engine.cc
-index 4a54f64..29c6159 100644
+index 4a54f64..120f8cc 100644
 --- a/src/rime/engine.cc
 +++ b/src/rime/engine.cc
-@@ -249,7 +249,8 @@ void ConcreteEngine::CommitText(string text) {
+@@ -242,6 +242,11 @@ void ConcreteEngine::FormatText(string* text) {
+ }
+
+ void ConcreteEngine::CommitText(string text) {
++  const string pending = context_->get_property("nova_pending_prefix");
++  if (!pending.empty()) {
++    text.insert(0, pending);
++    context_->set_property("nova_pending_prefix", "");
++  }
+   context_->commit_history().Push(CommitRecord{"raw", text});
+   FormatText(&text);
+   DLOG(INFO) << "committing text: " << text;
+@@ -249,7 +254,12 @@ void ConcreteEngine::CommitText(string text) {
  }
  
  void ConcreteEngine::OnCommit(Context* ctx) {
 -  context_->commit_history().Push(ctx->composition(), ctx->input());
++  const string pending = ctx->get_property("nova_pending_prefix");
++  if (!pending.empty()) {
++    ctx->commit_history().Push(CommitRecord{"raw", pending});
++  }
 +  context_->commit_history().Push(ctx->composition(), ctx->input(),
 +                                  ctx->GetRawSpan());
    string text = ctx->GetCommitText();

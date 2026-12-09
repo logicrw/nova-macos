@@ -256,6 +256,7 @@ aaaa	工
 - 运行时（`lua/nova_hotkeys.lua`）只读 `keys.yaml`，manifest 里的 `bindings` 不读。
 - `keys.yaml` 里可以写两类内容：
   - **预设覆盖**（顶层）：`letter`、`syllable`、`focus`、`resize` 四个动作，各自选一组键。`letter` 和 `syllable` 可选 `plain`、`alt`、`ctrl`、`shift`；`focus` 可选 `tab`、`shift`、`alt`、`ctrl`、`plain`；`resize` 可选 `brackets`、`comma`、`shift`。写了别的值，运行时会忽略，校验不报错。
+  - **开关 `pending_punctuation: true`**（标点暂存，1.0.6+）：任一启用的 keymap 插件写了就打开。运行时在 `lua/nova_pending_punctuation.lua`：中文标点把当前一句连同标点存进属性 `nova_pending_prefix` 并清空输入；librime 补丁让 `GetCommitText` / `GetPreedit` / `CommitText` 带上这段前缀、`IsComposing` 在只有前缀时也为真；`nova_lm` 把它接在上文后面打分。只剩前缀时空格/回车整段上屏，退格撤回上一次暂存，Esc 清空；切英文、`commitComposition`（切应用）时前缀照常上屏。核心 Lua 里判断「有没有正在打的编码」一律看 `ctx.input`，不用 `is_composing()`（`nova_pairs` 除外：有前缀时不该把退格当成删配对符号）。
   - **`bindings:` 自定义绑定**：每行 `<按键>: <动作>[:<参数>]`。
 - 支持的 21 种动作：
   - `letter`（`±1`，逐字母移动光标）

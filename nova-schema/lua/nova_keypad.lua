@@ -21,7 +21,7 @@ local function func(key, env)
     local name = MAP[key.keycode]
     if not name then return 2 end
     local ctx = env.engine.context
-    if not ctx:is_composing() or ctx:get_option("ascii_mode") then return 2 end
+    if ctx.input == "" or ctx:get_option("ascii_mode") then return 2 end
     env.engine:process_key(KeyEvent(name))
     return 1
 end

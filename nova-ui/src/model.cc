@@ -287,6 +287,11 @@ NovaUIContentHandle* nova_ui_assemble(const NovaUIAssembleInput* in) {
     }
   }
 
+  const std::string pending = str(in->prop_pending_prefix);
+  if (!pending.empty() && (!tree.empty() || h->preedit.empty())) {
+    h->preedit = pending;
+  }
+
   NovaUITree* parsed_tree = nova_ui_tree_parse(tree.c_str());
   h->tree = std::move(*parsed_tree);
   delete parsed_tree;

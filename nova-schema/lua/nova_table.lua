@@ -646,7 +646,7 @@ function M.keys(key, env)
         return 1
     end
 
-    if not ctx:is_composing() then
+    if raw == "" then
         if k == st.delim_byte and not key:shift() then
             env.engine:commit_text(ctx:get_option("ascii_punct") and st.delim or (st.delim == ";" and "；" or st.delim))
             return 1

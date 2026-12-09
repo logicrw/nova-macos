@@ -185,6 +185,8 @@ local plugin_bindings = {}
 local plugin_preset_owners = {}
 local plugin_binding_owners = {}
 local conflicts = {}
+-- 键位插件 keys.yaml 里写了 pending_punctuation: true 时打开标点暂存（nova_pending_punctuation.lua）。
+local pending_punctuation = false
 
 local function plugin_id_from_dir(dir)
     local trimmed = dir:gsub("[/\\]+$", "")
@@ -253,6 +255,9 @@ local function load_keys_yaml(path, owner_id)
                             in_bindings = true
                         else
                             in_bindings = false
+                            if k == "pending_punctuation" and v == "true" then
+                                pending_punctuation = true
+                            end
                             if PRESET_SET[k] and PRESET_SET[k][v] then
                                 if plugin_preset_owners[k] and plugin_preset_owners[k] ~= owner_id then
                                     conflicts[#conflicts + 1] = {
@@ -312,6 +317,7 @@ local function sync(ctx)
     plugin_preset_owners = {}
     plugin_binding_owners = {}
     conflicts = {}
+    pending_punctuation = false
     if dirs == "" then return end
     for dir in dirs:gmatch("[^\r\n]+") do
         if dir ~= "" then
@@ -373,7 +379,13 @@ local function action(key, ctx)
     return nil, step, class
 end
 
+local function punctuation_pending(ctx)
+    sync(ctx)
+    return pending_punctuation
+end
+
 return {
     action = action,
+    pending_punctuation = punctuation_pending,
     _conflicts = function() return conflicts end,
 }

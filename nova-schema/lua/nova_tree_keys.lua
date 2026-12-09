@@ -204,12 +204,14 @@ local function init(env)
     if not migrated then log.error("nova_tree_keys: " .. tostring(err)) end
     env.commit = ctx.commit_notifier:connect(function(c)
         -- 学边界、学词两组各自出错时打日志、不往外抛（nova_learn_policy 的 guard）；这里兜住组装事件时出的错。
-        local learned, err = pcall(learn_commit, env, c, c:get_commit_text())
+        -- 标点暂存（nova_pending_punctuation）：已暂存的前文上屏时一起带出，不重复学。
+        local text = c:get_commit_text():sub(#c:get_property("nova_pending_prefix") + 1)
+        local learned, err = pcall(learn_commit, env, c, text)
         if not learned then log.error("nova_tree_keys: " .. tostring(err)) end
         clear(c)
     end)
     env.update = ctx.update_notifier:connect(function(c)
-        if not c:is_composing() then clear(c) end
+        if c.input == "" then clear(c) end
     end)
 end
 
@@ -1000,7 +1002,7 @@ local function func(key, env)
             return 1
         end
     end
-    if not ctx:is_composing() then return 2 end
+    if ctx.input == "" then return 2 end
     -- 原来 emacs_editing 预设在输入中接管的键（现在由插件 keymap-emacs 提供）：没绑动作时输入中吞掉、不做事，
     -- 和去掉预设前一样不落到应用里（文本框里 ⌃K 删到行尾、终端里 ⌃D 发 EOF，输入串却还在）。
     if not action and FORMER_EMACS_KEY[(key:ctrl() and "c" or "") .. (key:alt() and "a" or "") .. (key:shift() and "s" or "") .. code] then

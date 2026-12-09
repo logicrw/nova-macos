@@ -37,13 +37,14 @@ bool Property(void* api, uintptr_t session, const char* name, size_t capacity, s
 NovaUIContentHandle* nova_ui_rime_assemble(void* api, uintptr_t session, const NovaUIAssembleInput* base) {
   NovaUIAssembleInput in = *base;
   const char* input = A(api)->get_input(session);
-  std::string tree, list, cursor, raw, map, caret;
+  std::string tree, list, cursor, raw, map, caret, pending;
   const bool has_tree = Property(api, session, "nova_tree", 8192, &tree);
   const bool has_list = Property(api, session, "nova_list", 1024, &list);
   const bool has_cursor = Property(api, session, "nova_cursor", 32, &cursor);
   const bool has_raw = Property(api, session, "nova_qp_raw", 4096, &raw);
   const bool has_map = Property(api, session, "nova_qp_map", 16384, &map);
   const bool has_caret = Property(api, session, "nova_qp_caret", 64, &caret);
+  const bool has_pending = Property(api, session, "nova_pending_prefix", 4096, &pending);
   in.input = input ? input : "";
   in.prop_tree = has_tree ? tree.c_str() : nullptr;
   in.prop_list = has_list ? list.c_str() : nullptr;
@@ -51,6 +52,7 @@ NovaUIContentHandle* nova_ui_rime_assemble(void* api, uintptr_t session, const N
   in.prop_qp_raw = has_raw ? raw.c_str() : nullptr;
   in.prop_qp_map = has_map ? map.c_str() : nullptr;
   in.prop_qp_caret = has_caret ? caret.c_str() : nullptr;
+  in.prop_pending_prefix = has_pending ? pending.c_str() : nullptr;
   return nova_ui_assemble(&in);
 }
 

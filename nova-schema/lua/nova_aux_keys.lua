@@ -20,7 +20,7 @@ local function func(key, env)
         return 2
     end
     if code == GRAVE and not key:shift() then
-        if not ctx:is_composing() then
+        if ctx.input == "" then
             env.pending = 0
             return 2
         end

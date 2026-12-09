@@ -35,6 +35,7 @@ engine:
     # 沙盒化钩子插件（type: hook）：无启用插件时直接跳过。
     - lua_processor@*nova_hooks*processor
     - ascii_composer
+    - lua_processor@*nova_pending_punctuation
     # 形码整句插件（type: table，如五笔 86）：只在 nova_layout_type == "table" 时接管。
     - lua_processor@*nova_table*keys
     # 输入中按小键盘的键换成主键盘同一个键，要在 nova_raw_keys 之前（小键盘 . 也要能打网址）。

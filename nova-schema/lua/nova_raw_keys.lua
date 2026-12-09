@@ -28,7 +28,7 @@ local function func(key, env)
     if code < 0x21 or code > 0x7e then return 2 end
     if (code >= 0x61 and code <= 0x7a) or (code >= 0x41 and code <= 0x5a) then return 2 end
     local ctx = env.engine.context
-    if not ctx:is_composing() or ctx:get_option("ascii_mode") then return 2 end
+    if ctx.input == "" or ctx:get_option("ascii_mode") then return 2 end
     -- 光标在输入中间时不管。
     if (ctx:get_property("nova_cursor") or "") ~= "" then return 2 end
     local raw = ctx:get_property("nova_qp_raw") or ""

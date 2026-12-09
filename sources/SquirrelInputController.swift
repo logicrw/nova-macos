@@ -169,7 +169,8 @@ final class SquirrelInputController: IMKInputController {
             if isQuanpinComposing {
               let raw = rimeProperty("nova_qp_raw") ?? ""
               let input = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
-              commit(string: raw.isEmpty ? input : raw)
+              let pending = rimeProperty("nova_pending_prefix") ?? ""
+              commit(string: pending + (raw.isEmpty ? input : raw))
               rimeAPI.clear_composition(session)
             }
             rimeAPI.set_option(session, "ascii_mode", true)
@@ -467,7 +468,12 @@ final class SquirrelInputController: IMKInputController {
     if session != 0 {
       if let input = rimeAPI.get_input(session) {
         let raw = rimeProperty("nova_qp_raw") ?? ""
-        commit(string: raw.isEmpty ? String(cString: input) : raw)
+        // 标点暂存：已暂存的前几句是确定的中文，一起上屏，不能丢。
+        let pending = rimeProperty("nova_pending_prefix") ?? ""
+        let rest = raw.isEmpty ? String(cString: input) : raw
+        if !(pending + rest).isEmpty {
+          commit(string: pending + rest)
+        }
         rimeAPI.clear_composition(session)
       }
       resetLMContext()

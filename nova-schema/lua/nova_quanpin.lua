@@ -1029,7 +1029,7 @@ local function init(env)
     env.units, env.code, env.passthrough = {}, "", false
     env.update = ctx.update_notifier:connect(function(c)
         env.layout = layout_of(c)
-        if not env.layout or not c:is_composing() then
+        if not env.layout or c.input == "" then
             env.passthrough = false
             reset(env, c)
             return
@@ -1071,7 +1071,7 @@ local function func(key, env)
     local code = key.keycode
     local lower = code >= 0x61 and code <= 0x7a
     local upper = code >= 0x41 and code <= 0x5a
-    if not ctx:is_composing() then
+    if ctx.input == "" then
         if key:alt() or key:ctrl() then return 2 end
         if not lower then return 2 end
         env.units, env.code, env.passthrough = {}, "", false

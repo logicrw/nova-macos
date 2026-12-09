@@ -142,6 +142,8 @@ int nova_ui_code_position(const NovaUIContent* content, int letter);
 
 /* ---- 内容组装 ---- */
 
+#define NOVA_UI_HAS_PENDING_PREFIX 1
+
 /* 决定显示树还是普通列表、字母行显示什么：纯数据输入，不依赖平台。
  * 所有字符串指针可以为 NULL（等同没有这个属性）。 */
 typedef struct {
@@ -171,6 +173,8 @@ typedef struct {
   int label_count;
   /* 属性 nova_qp_caret（`拼音位置:双拼光标`），没有传 NULL。 */
   const char* prop_qp_caret;
+  /* 已暂存的带标点前文，不参与词块和按键下标。 */
+  const char* prop_pending_prefix;
 } NovaUIAssembleInput;
 
 typedef struct NovaUIContentHandle NovaUIContentHandle;
