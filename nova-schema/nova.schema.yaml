@@ -194,6 +194,8 @@ nova_lm:
   reranker_idle_ms: 120
   reranker_context: 180
   reranker_gpu: true
+  # 通用 BPE 主模型（Large / Ultra 档）优先用 GPU；逐字对齐的小模型始终走 CPU。设 false 强制 CPU。
+  primary_gpu: true
   reranker_min_syllables: 3
   # Stage-1 长文实体复制偏置 + 本地衰减个人实体软记忆（<0.1ms，100% 离线，无需 Stage-2 也能消歧长距人名/术语）。
   copy_bias: true

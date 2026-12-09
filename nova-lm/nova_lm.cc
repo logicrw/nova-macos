@@ -393,10 +393,11 @@ static string backend_dir() {
 // costs time on every key, so a model loaded without the wish does not compute it. See model() for switching it.
 static std::atomic<bool> g_want_ent{false};
 static bool g_loaded_ent = false;  // the wish g_loaded_from was loaded with
+static bool g_loaded_gpu = true;   // the `nova_lm/primary_gpu` g_loaded_from was loaded with
 
 static std::shared_ptr<Model> load_model(const string &model_path, const string &charmap_path, const string &rare_path,
                                          const string &lexicon_path, const string &word_readings_path, int threads,
-                                         int cap, bool want_ent) {
+                                         int cap, bool want_ent, bool primary_gpu) {
   auto m = std::make_shared<Model>(model_path);
   string line;
   if (!lexicon_path.empty()) {
@@ -457,8 +458,8 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
       if (!codes.empty()) m->word_readings.emplace(std::move(w), std::move(codes));
     }
   }
-  bool prefer_gpu = m->tok.is_general_bpe();
-  if (const char *eg = getenv("NOVA_PRIMARY_GPU"); eg && eg[0]) prefer_gpu = atoi(eg) != 0;
+  // Only general byte-level BPE models (the larger tiers) go to the GPU; character-aligned models stay on the CPU.
+  const bool prefer_gpu = primary_gpu && m->tok.is_general_bpe();
   if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true, true, prefer_gpu)) return nullptr;
   m->general = m->lm.is_hybrid() || m->tok.is_general_bpe();
   if (m->general) {
@@ -719,20 +720,22 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
 // Load in the background the first time; the filter passes everything through until it is ready.
 // When the model path or `nova_lm/entity` changes, reload in the background; the old model serves until then.
 static std::shared_ptr<Model> model(const string &model_path, const string &charmap_path, const string &rare_path,
-                                    const string &lexicon_path, const string &word_readings_path, int threads) {
+                                    const string &lexicon_path, const string &word_readings_path, int threads,
+                                    bool primary_gpu) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const bool want_ent = g_want_ent.load();
   if (g_loading || model_path.empty() || charmap_path.empty()) return g_model;
   // one attempt per path and wish, so a broken file is not reloaded on every key
-  if (g_loaded_from == model_path && g_loaded_ent == want_ent) return g_model;
+  if (g_loaded_from == model_path && g_loaded_ent == want_ent && g_loaded_gpu == primary_gpu) return g_model;
   g_loading = true;
   g_loaded_from = model_path;
   g_loaded_ent = want_ent;
+  g_loaded_gpu = primary_gpu;
   std::thread([=] {
     auto t0 = std::chrono::steady_clock::now();
     std::shared_ptr<Model> m;
     try {
-      m = load_model(model_path, charmap_path, rare_path, lexicon_path, word_readings_path, threads, 4096, want_ent);
+      m = load_model(model_path, charmap_path, rare_path, lexicon_path, word_readings_path, threads, 4096, want_ent, primary_gpu);
     } catch (const std::exception &e) {
       log_line(string("load FAILED ") + e.what());
     }
@@ -917,6 +920,7 @@ class NovaLmFilter : public rime::Filter {
       config->GetInt("nova_lm/reranker_idle_ms", &reranker_idle_ms_);
       config->GetInt("nova_lm/reranker_context", &reranker_context_chars_);
       config->GetBool("nova_lm/reranker_gpu", &reranker_gpu_);
+      config->GetBool("nova_lm/primary_gpu", &primary_gpu_);
       config->GetInt("nova_lm/reranker_min_syllables", &reranker_min_syllables_);
       config->GetBool("nova_lm/copy_bias", &copy_bias_);
       config->GetDouble("nova_lm/copy_bias_scale", &copy_bias_scale_);
@@ -943,6 +947,7 @@ class NovaLmFilter : public rime::Filter {
       if (const char *e = getenv("NOVA_RERANKER_TOPK")) reranker_topk_ = atoi(e);
       if (const char *e = getenv("NOVA_RERANKER_SYNC")) reranker_sync_ = atoi(e) != 0;
       if (const char *e = getenv("NOVA_RERANKER_GPU")) reranker_gpu_ = atoi(e) != 0;
+      if (const char *e = getenv("NOVA_PRIMARY_GPU"); e && e[0]) primary_gpu_ = atoi(e) != 0;
       if (const char *e = getenv("NOVA_COPY_BIAS")) copy_bias_ = atoi(e) != 0;
       if (const char *e = getenv("NOVA_COPY_BIAS_SCALE")) copy_bias_scale_ = atof(e);
       if (const char *e = getenv("NOVA_PERSONAL_MEMORY")) personal_memory_ = atoi(e) != 0;
@@ -973,7 +978,7 @@ class NovaLmFilter : public rime::Filter {
     base_repick_tau_ = repick_tau_;
     base_reranker_w_ = reranker_w_;
     g_want_ent = entity_;
-    model(model_file_, charmap_file_, rare_file_, lexicon_file_, word_readings_file_, threads_);
+    model(model_file_, charmap_file_, rare_file_, lexicon_file_, word_readings_file_, threads_, primary_gpu_);
     if (!reranker_file_.empty()) reranker_model(reranker_file_, threads_, reranker_gpu_);
     if (ready()) announce(engine_->context());
     if (reranker_ready() && engine_->context()) engine_->context()->set_property("nova_lm_reranker_ready", "1");
@@ -1328,9 +1333,9 @@ class NovaLmFilter : public rime::Filter {
     string desired = prop_model.empty() ? base_model_file_ : prop_model;
     if (desired != active_model_file_) {
       active_model_file_ = desired;
-      model(active_model_file_, charmap_file_, rare_file_, lexicon_file_, word_readings_file_, threads_);
+      model(active_model_file_, charmap_file_, rare_file_, lexicon_file_, word_readings_file_, threads_, primary_gpu_);
     } else if (!g_loading.load()) {
-      model(active_model_file_, charmap_file_, rare_file_, lexicon_file_, word_readings_file_, threads_);
+      model(active_model_file_, charmap_file_, rare_file_, lexicon_file_, word_readings_file_, threads_, primary_gpu_);
     }
     string prop_rr = ctx->get_property("nova_lm_reranker");
     string desired_rr = prop_rr.empty() ? base_reranker_file_ : prop_rr;
@@ -1979,7 +1984,9 @@ class NovaLmFilter : public rime::Filter {
         }
       }
 
-      // Priority B: Boundary-aligned multi-char `m.code_lex` word substitutions (L=2..4, up to 8)
+      // Priority B: Boundary-aligned multi-char `m.code_lex` word substitutions (L=2..4, up to 8). Kept exactly as
+      // evaluated on VERDICT 5051 (tools/rerank-fit/README.md): only whole-word spans on the base's lexicon cut or on
+      // block boundaries; a span that cuts through a word has no comparable current score, so it is not proposed.
       vector<u32string> bases{s1_winner};
       if (!ranked.empty() && ranked[0].second.size() == n_syl && ranked[0].second != s1_winner)
         bases.push_back(ranked[0].second);
@@ -2012,19 +2019,17 @@ class NovaLmFilter : public rime::Filter {
             if (blk.b <= n_syl) is_cut[blk.b] = true;
           }
           for (size_t i = 0; i < n_syl; ++i) {
+            if (!is_cut[i]) continue;
             for (size_t L = 2; L <= 4 && i + L <= n_syl; ++L) {
-              const bool boundary_ok = is_cut[i] && is_cut[i + L];
-              if (!boundary_ok && bi > 0) continue;
+              if (!is_cut[i + L]) continue;
               auto it = m.code_lex.find(zrm.substr(2 * i, 2 * L));
               if (it == m.code_lex.end()) continue;
               u32string cur_sub = base.substr(i, L);
-              float cur_lp = boundary_ok ? (float)(bdp[i + L] - bdp[i]) : (float)(-3.8 * (double)L);
-              float cut_pen = boundary_ok ? 0.f : 0.8f;
+              float cur_lp = (float)(bdp[i + L] - bdp[i]);
               for (size_t wi = 0; wi < it->second.size() && wi < 4; ++wi) {
                 const auto &[lp, w] = it->second[wi];
-                if (w != cur_sub && lp > -14.5f) {
-                  wsubs.push_back({(lp - cur_lp) - 0.8f * (float)bi - cut_pen, base.substr(0, i) + w + base.substr(i + L)});
-                }
+                if (w != cur_sub && lp > -14.5f)
+                  wsubs.push_back({(lp - cur_lp) - 0.8f * (float)bi, base.substr(0, i) + w + base.substr(i + L)});
               }
             }
           }
@@ -2032,7 +2037,7 @@ class NovaLmFilter : public rime::Filter {
         std::sort(wsubs.begin(), wsubs.end(), [](const SubCand &a, const SubCand &b) { return a.gain > b.gain; });
         int added_w = 0;
         for (const auto &sc : wsubs) {
-          if (added_w >= 10 || cands.size() >= max_pool) break;
+          if (added_w >= 8 || cands.size() >= max_pool) break;
           size_t prev_sz = cands.size();
           add_pool(sc.s);
           if (cands.size() > prev_sz) ++added_w;
@@ -2213,9 +2218,12 @@ class NovaLmFilter : public rime::Filter {
       }
 
       const bool dual_mode = !res.co_scores.empty() && !m.mixed_bpe && !m.general;
-      const float scale = (float)(reranker_w_ > 0 ? reranker_w_ / 1.15 : 0.0);
-      const float w_med = dual_mode ? (0.35f * scale) : (0.60f * (float)reranker_w_);
-      const float w_lg = dual_mode ? (0.20f * scale) : 0.f;
+      // `reranker_weight` (rw) scales the reranker's own evidence in every fusion below: 1.0 is the evaluated
+      // setting, larger trusts the reranker more, smaller trusts the main model more, 0 disables Stage-2 (has_rr).
+      // The main-model weights are the values the fusion was tuned with at rw = 1.0.
+      const float rw = (float)reranker_w_;
+      const float w_med = dual_mode ? (0.35f / 1.15f) : 0.60f;
+      const float w_lg = dual_mode ? (0.20f / 1.15f) : 0.f;
       const float w_rd = 0.85f;
       const float w_wp = dual_mode ? (0.85f * 0.15f) : 0.15f;
 
@@ -2355,19 +2363,20 @@ class NovaLmFilter : public rime::Filter {
 
         for (size_t i = 0; i < nr; ++i) {
           const auto &r = rows[i];
-          const float s2_rel = r.s2_nl - s2_nl_max;
-          const float eos_rel = r.eos_nl - eos_max;
+          // reranker-derived features are scaled by rw (see above); main-model ones are not
+          const float s2_rel = rw * (r.s2_nl - s2_nl_max);
+          const float eos_rel = rw * (r.eos_nl - eos_max);
           const float med_rel = r.med_lm - med_max;
           const float rd_rel = r.rd_full - rd_max;
           const float nw_rel = (float)(r.nw - nw_min);
           const float is_s1 = r.is_s1 ? 1.0f : 0.0f;
-          const float is_s2_t1 = (i == s2_t1) ? 1.0f : 0.0f;
+          const float is_s2_t1 = (i == s2_t1) ? rw : 0.0f;
           const float both_t1 = is_s1 * is_s2_t1;
           const float is_m_t2 = (i == med_t1 || i == med_t2) ? 1.0f : 0.0f;
-          const float is_s2_t2 = (i == s2_t1 || i == s2_t2) ? 1.0f : 0.0f;
-          const float lsm_s2_1 = (r.s2_tot - s2_tot_max) - lz_s2_1;
+          const float is_s2_t2 = (i == s2_t1 || i == s2_t2) ? rw : 0.0f;
+          const float lsm_s2_1 = rw * ((r.s2_tot - s2_tot_max) - lz_s2_1);
           const float lsm_m_1 = med_rel - lz_m_1;
-          const float lsm_s2_2 = 0.5f * (r.s2_tot - s2_tot_max) - lz_s2_2;
+          const float lsm_s2_2 = rw * (0.5f * (r.s2_tot - s2_tot_max) - lz_s2_2);
           const float lsm_m_2 = 0.5f * med_rel - lz_m_2;
 
           // Scale by 2.0f so softmax(sc) posterior matches true ~89-91% accuracy for block confidence highlighting.
@@ -2424,19 +2433,19 @@ class NovaLmFilter : public rime::Filter {
         const float char_len = std::max(1.0f, (float)rows[0].c.size());
         for (size_t i = 0; i < nr; ++i) {
           const auto &r = rows[i];
-          const float s2_rel = r.s2_nl - s2_nl_max;
-          const float eos_rel = r.eos_nl - eos_max;
-          const float u_rel = r.s2_tot - s2_tot_max;
+          const float s2_rel = rw * (r.s2_nl - s2_nl_max);
+          const float eos_rel = rw * (r.eos_nl - eos_max);
+          const float u_rel = rw * (r.s2_tot - s2_tot_max);
           const float med_rel = (r.med_lm + r.rd_full) - med_max;
           const float lg_rel = (r.lg_lm + r.rd_full) - lg_max;
           const float rd_rel = r.rd_full - rd_max;
           const float nw_rel = (float)(r.nw - nw_min);
           const float is_s1 = r.is_s1 ? 1.0f : 0.0f;
-          const float is_17 = (i == s2_t1) ? 1.0f : 0.0f;
+          const float is_17 = (i == s2_t1) ? rw : 0.0f;
           const float sc = 2.0f * (
               +0.0349f * s2_rel + 0.2791f * eos_rel + 0.0078f * med_rel + 0.0509f * lg_rel +
               0.0414f * rd_rel - 0.1772f * nw_rel + 0.0900f * is_s1 + 0.0736f * is_17 +
-              0.0592f * (is_s1 * is_17) + 0.1884f * (u_rel - lz_s2) + 0.0078f * (med_rel - lz_med) +
+              0.0592f * (is_s1 * is_17) + 0.1884f * (u_rel - rw * lz_s2) + 0.0078f * (med_rel - lz_med) +
               0.0509f * (lg_rel - lz_lg) + 0.0007f * (no_ctx * u_rel) + 0.0623f * (no_ctx * med_rel) +
               0.0989f * (u_rel / char_len));
           blended.emplace(r.c, sc);
@@ -2451,7 +2460,7 @@ class NovaLmFilter : public rime::Filter {
                             ? (1.20f * ((r.is_s1 ? 0.70f : 0.f) +
                                         (!res.co_winner.empty() && r.c == res.co_winner ? 0.50f : 0.f)))
                             : (r.is_s1 ? 1.40f : 0.f);
-          float sc = r.s2_tot + w_med * r.med_lm + w_lg * r.lg_lm + w_rd * r.rd_full - w_wp * (float)r.nw + m_bon;
+          float sc = rw * r.s2_tot + w_med * r.med_lm + w_lg * r.lg_lm + w_rd * r.rd_full - w_wp * (float)r.nw + m_bon;
           blended.emplace(r.c, sc);
           if (sc > best_sc) {
             best_sc = sc;
@@ -3443,7 +3452,8 @@ class NovaLmFilter : public rime::Filter {
   // typing stays ~10-20 ms/key while retaining full multi-token BPE + 1-span lexicon graft accuracy.
   bool run_bpe_v3(Model &m, const vector<Block> &blocks, const vector<string> &keys, const u32string &top,
                   const vector<u32string> &sentences, const AltMap &alts, int beam_w,
-                  std::unordered_map<u32string, float> *out_scored, u32string *out_winner) {
+                  std::unordered_map<u32string, float> *out_scored, u32string *out_winner, bool *tree_full) {
+    *tree_full = false;
     const size_t n_syl = keys.size();
     if (!m.bpe_v3 || n_syl == 0 || top.size() != n_syl || tail_ < 0) return false;
     const int BEAM = std::max(4, std::min(beam_w, 12));
@@ -3577,6 +3587,21 @@ class NovaLmFilter : public rime::Filter {
         }
       };
 
+      // First tokens of lexicon words (2-4 syllables) starting at syllable i; they get protected beam slots.
+      auto prot_at = [&](size_t i) {
+        std::unordered_set<int> prot_tids;
+        if (zrm.size() == 2 * n_syl) {
+          for (size_t L = 2; L <= 4 && i + L <= n_syl; ++L) {
+            auto it_lj = m.zrm_to_lex_jumps.find(zrm.substr(2 * i, 2 * L));
+            if (it_lj == m.zrm_to_lex_jumps.end()) continue;
+            for (const auto &lj : it_lj->second) {
+              if (!lj.tids.empty() && span_matches_pin(i, lj.text)) prot_tids.insert(lj.tids[0]);
+            }
+          }
+        }
+        return prot_tids;
+      };
+
       vector<vector<BpeHyp>> dp(n_syl + 1);
       if (reuse == 0) {
         dp[0].push_back({-1, -1, tail_, U"", 0.f, false});
@@ -3587,9 +3612,10 @@ class NovaLmFilter : public rime::Filter {
         bpe_step_sigs_.resize(reuse);
         dp[reuse] = bpe_saved_dp_[reuse];
         size_t start_replay = reuse > 6 ? reuse - 6 : 0;
-        std::unordered_set<int> empty_prot;
+        // Replayed expansions must protect the same lexicon tokens as a cold build would, or the same
+        // typed string yields different candidates depending on whether the prefix cache was reused.
         for (size_t r = start_replay; r < reuse; ++r) {
-          expand_from(r, bpe_saved_dp_[r], empty_prot, reuse + 1, dp);
+          expand_from(r, bpe_saved_dp_[r], prot_at(r), reuse + 1, dp);
         }
       }
 
@@ -3622,7 +3648,10 @@ class NovaLmFilter : public rime::Filter {
               } else {
                 vector<context_helpers::Piece> ps{{h.last_tid, 0, 0}};
                 h.node = token_prefixes_.add(m.lm, h.parent_node, ps);
-                if (h.node < 0) return false;
+                if (h.node < 0) {
+                  *tree_full = true;
+                  return false;
+                }
                 any_added = true;
               }
             }
@@ -3635,17 +3664,7 @@ class NovaLmFilter : public rime::Filter {
         }
         if (dp[i].empty()) continue;
 
-        std::unordered_set<int> prot_tids;
-        if (zrm.size() == 2 * n_syl) {
-          for (size_t L = 2; L <= 4 && i + L <= n_syl; ++L) {
-            auto it_lj = m.zrm_to_lex_jumps.find(zrm.substr(2 * i, 2 * L));
-            if (it_lj == m.zrm_to_lex_jumps.end()) continue;
-            for (const auto &lj : it_lj->second) {
-              if (!lj.tids.empty() && span_matches_pin(i, lj.text)) prot_tids.insert(lj.tids[0]);
-            }
-          }
-        }
-        expand_from(i, dp[i], prot_tids, i + 1, dp);
+        expand_from(i, dp[i], prot_at(i), i + 1, dp);
 
         for (size_t L = 1; L <= 6 && i + L <= n_syl; ++L) {
           auto &dst = dp[i + L];
@@ -3743,7 +3762,10 @@ class NovaLmFilter : public rime::Filter {
       for (int id : ids) ps.push_back({id, 0, 0});
       int prev_lm_sz = m.lm.size();
       int en = ps.empty() ? tail_ : token_prefixes_.add(m.lm, tail_, ps);
-      if (en < 0) return false;
+      if (en < 0) {
+        *tree_full = true;
+        return false;
+      }
       if (m.lm.size() > prev_lm_sz) any_new_nodes = true;
       seqs.push_back(&ids);
       end_nodes.push_back(en);
@@ -4342,7 +4364,8 @@ class NovaLmFilter : public rime::Filter {
     const string cur_inp = rctx ? rctx->input() : "";
     const bool is_idle_now = rctx && !cur_inp.empty() && rctx->get_property("nova_idle_state") == cur_inp;
     const bool rr_sync_now = reranker_sync_ || reranker_idle_ms_ <= 0;
-    const bool has_rr = reranker_ready() != nullptr;
+    // reranker_weight 0 switches the reranker off: no Stage-2 work at all.
+    const bool has_rr = reranker_w_ > 0.0 && reranker_ready() != nullptr;
     // Fast-path for odd Shuangpin keys (trailing incomplete consonant where nova_sentences freezes all blocks):
     // every block is frozen and syllable keys/context/mode are unchanged, so the previous rewritten tree is exact.
     if (!is_idle_now && !rr_sync_now && !repick_frozen_ && typo_lines.empty() && !last_out_tree_.empty() &&
@@ -4432,16 +4455,29 @@ class NovaLmFilter : public rime::Filter {
     u32string bpe_winner;
     bool bpe_applied = false;
     if (m.bpe_v3) {
+      // Only a full tree is worth a rebuild and retry; any other failure is deterministic for this input. Either way,
+      // if the BPE search does not produce a result the key falls back to the decoder-scored path below instead of
+      // skipping the rerank.
       for (int attempt = 0;; attempt++) {
-        if (run_bpe_v3(m, blocks, keys, top, sentences, alts, 12, &scored, &bpe_winner)) {
+        bool tree_full = false;
+        if (run_bpe_v3(m, blocks, keys, top, sentences, alts, 12, &scored, &bpe_winner, &tree_full)) {
           bpe_applied = true;
           break;
         }
-        if (attempt) return false;
+        if (!tree_full || attempt) break;
         m.lm.truncate((int)context_.size());
         reset_tree();
       }
-    } else {
+      if (!bpe_applied) {
+        scored.clear();
+        bpe_winner.clear();
+        // The BPE path never maintains the decoder beam: start it cold, but keep the BPE prefix cache.
+        beams_.assign(1, {{U"", 0.f}});
+        beam_keys_.clear();
+        last_beam_width_ = 0;
+      }
+    }
+    if (!bpe_applied) {
       for (int attempt = 0;; attempt++) {
         size_t step = 0;
         if (last_beam_width_ >= cur_beam) {
@@ -4977,6 +5013,7 @@ class NovaLmFilter : public rime::Filter {
   double reranker_w_ = 1.0, base_reranker_w_ = 1.0;
   int reranker_topk_ = 36, reranker_idle_ms_ = 120, reranker_context_chars_ = 180, reranker_min_syllables_ = 3;
   bool reranker_gpu_ = true, reranker_sync_ = false, rr_announced_ = false;
+  bool primary_gpu_ = true;  // nova_lm/primary_gpu: run general-BPE main models (Large / Ultra tiers) on the GPU
   std::shared_ptr<RerankState> rr_state_;
   std::thread rr_thread_;
   int sentences_ = 5, beam_ = 32, threads_ = 4, context_chars_ = 30, context_timeout_ = 300;
