@@ -40,12 +40,10 @@
 -- 别的时候照旧是选词键。选自然码时这个处理器什么都不做。
 
 local tree_keys = require("nova_tree_keys")
+local layouts = require("nova_layout")
 local hotkeys = require("nova_hotkeys")
 
 local TABLE_FILE = "nova_quanpin.txt"
-local PLUGIN_DIR = "plugins/"
--- 旧版的单选开关（Windows 版、用户的 nova.custom.yaml 可能还在用），对到同名的插件。
-local LEGACY = { "flypy", "mspy", "sogou" }
 local GARBAGE = -40.0
 -- 简拼音节的罚分，要介于正常音节（二元分数一般在 -3 到 -12）和 GARBAGE 之间。
 local ABBREV = -20.0
@@ -112,80 +110,9 @@ for letter in ("bpmfdtnlgkhjqxrzcsyw"):gmatch(".") do INITIAL_KEY[letter] = lett
 
 local T  -- 表，所有会话共用，第一次用时读
 
-local function find_file(name)
-    for _, dir in ipairs({ rime_api.get_user_data_dir(), rime_api.get_shared_data_dir() }) do
-        local file = io.open(dir .. "/" .. name, "r")
-        if file then file:close() return dir .. "/" .. name end
-    end
-end
-
--- 别家双拼的表：T.sp[方案][两个键] = 音节，T.sp_key[方案][音节] = 两个键，
--- T.sp_first[方案][键] = 以这个键开头的最常用音节的自然码首键（没打完的音节用），
--- T.sp_semicolon[方案] = 用不用 ; 键。第一次用到某个方案时读它的插件；读不到记成 false。
-local function plugin_dir(id)
-    if not id:match("^[a-z0-9_-]+$") then return nil end
-    local path = find_file(PLUGIN_DIR .. id .. "/keys.tsv")
-    return path and path:sub(1, -#"keys.tsv" - 1)
-end
-
-local function load_shuangpin(id, gen, hint)
-    local stamp = gen .. "|" .. (hint or "")
-    if T.sp[id] ~= nil and T.sp_gen[id] == stamp then return T.sp[id] ~= false end
-    T.sp_gen[id] = stamp
-    local dir = hint and hint ~= "" and hint or nil
-    local keys_file = dir and io.open(dir .. "keys.tsv", "r")
-    if not keys_file then
-        -- 没有提示，或提示的文件夹没了：按 id 找。
-        dir = plugin_dir(id)
-        keys_file = dir and io.open(dir .. "keys.tsv", "r")
-    end
-    if not keys_file then
-        log.error("nova_quanpin: plugin " .. id .. " not found")
-        T.sp[id] = false
-        return false
-    end
-    local sp, sp_key, sp_first, best = {}, {}, {}, {}
-    -- 声母键：以这个键开头的音节全是同一个声母（zh、b、y…，零声母不算）时，记下这个声母的自然码键，
-    -- 单打这个键可以当简拼（开关 sp_abbrev）。小鹤 v 是 zh，智能ABC 的 a 是 zh；小鹤的 a 开头是零声母，不算。
-    local initial_of = {}
-    for line in keys_file:lines() do
-        local keys, syllable = line:match("^([%l;][%l;])\t(%l+)$")
-        local code = keys and T.code[syllable]
-        if code then
-            sp[keys] = syllable
-            sp_key[syllable] = sp_key[syllable] or keys
-            local k = keys:sub(1, 1)
-            if not best[k] or T.uni[syllable] > T.uni[best[k]] then
-                best[k] = syllable
-                sp_first[k] = code:sub(1, 1)
-            end
-            local two = syllable:sub(1, 2)
-            local initial = (two == "zh" or two == "ch" or two == "sh") and two or syllable:sub(1, 1)
-            local ikey = INITIAL_KEY[initial] or ""
-            if initial_of[k] == nil then initial_of[k] = ikey
-            elseif initial_of[k] ~= ikey then initial_of[k] = "" end
-        end
-    end
-    local sp_initial, sp_initial_key = {}, {}
-    for k, ikey in pairs(initial_of) do
-        if ikey ~= "" then
-            sp_initial[k] = ikey
-            if not sp_initial_key[ikey] or k == ikey then sp_initial_key[ikey] = k end
-        end
-    end
-    keys_file:close()
-    local semicolon = false
-    local manifest = io.open(dir .. "manifest.yaml", "r")
-    if manifest then
-        for line in manifest:lines() do
-            if line:match("^semicolon:%s*true%s*$") or line:match("^semicolon:%s*true%s+#") then semicolon = true end
-        end
-        manifest:close()
-    end
-    T.sp[id], T.sp_key[id], T.sp_first[id], T.sp_semicolon[id] = sp, sp_key, sp_first, semicolon
-    T.sp_initial[id], T.sp_initial_key[id] = sp_initial, sp_initial_key
-    return true
-end
+local find_file = layouts.find_file
+-- 双拼方案表在 nova_layout（T.sp、T.sp_key… 就是 layouts.store 里的同一张表）。
+local load_shuangpin = layouts.load
 
 -- 音节拆成声母（zh/ch/sh 或单辅音，或空）和韵母。y/w 按声母算。
 local function split_syllable(s)
@@ -372,7 +299,9 @@ local function load_table()
     T = { code = {}, uni = {}, bi = {}, lu = {}, lp = {}, prefix_syl = {}, prefix_code = {},
           inv = {}, rev = {}, maxl = 1, fix = {}, maxfix = 0, fuzzy = {}, fuzzy_typo = {}, maxfuzzy = 0,
           algebra_initials = {}, algebra_finals = {}, algebra_syllables = {}, has_algebra = false, algebra_sig = "\n",
-          sp = {}, sp_key = {}, sp_first = {}, sp_semicolon = {}, sp_gen = {}, sp_initial = {}, sp_initial_key = {} }
+          sp = layouts.store.sp, sp_key = layouts.store.sp_key, sp_first = layouts.store.sp_first,
+          sp_semicolon = layouts.store.sp_semicolon, sp_gen = layouts.store.sp_gen,
+          sp_initial = layouts.store.sp_initial, sp_initial_key = layouts.store.sp_initial_key }
     local path = find_file(TABLE_FILE)
     if not path then
         log.error("nova_quanpin: " .. TABLE_FILE .. " not found")
@@ -445,20 +374,10 @@ local function load_table()
     return T
 end
 
--- 现在用的输入方式："quanpin"、别家双拼插件的 id，或者 nil（自然码，这里不管；插件读不到时也当自然码）。
+-- 现在要转码的输入方式："quanpin"、别家双拼插件的 id，或者 nil（自然码、形码、读不到的插件，这里不管）。见 nova_layout。
 local function layout_of(ctx)
-    if ctx:get_property("nova_layout_type") == "table" then return nil end
-    if ctx:get_option("quanpin") then return "quanpin" end
-    local gen = ctx:get_property("nova_plugins_gen") or ""
-    -- 自然码直接走主词库，不经过 nova_quanpin 转码。
-    if ctx:get_option("zrm") then return nil end
-    local id = ctx:get_property("nova_layout") or ""
-    if id ~= "" and id ~= "zrm" and id ~= "quanpin" then
-        return load_shuangpin(id, gen, ctx:get_property("nova_layout_dir")) and id or nil
-    end
-    for _, name in ipairs(LEGACY) do
-        if ctx:get_option(name) then return load_shuangpin(name, gen) and name or nil end
-    end
+    local r = layouts.resolve(ctx)
+    return r.transcoded and r.id or nil
 end
 
 -- 别家双拼的一串键切成单元：每两个键一个音节，末尾单独一个键是没打完的音节。
@@ -1197,26 +1116,10 @@ local function uses_semicolon(ctx)
     return layout ~= nil and layout ~= "quanpin" and T.sp_semicolon[layout] == true
 end
 
--- 供 nova_hooks（Plugin API v2）查询当前打法与双拼/全拼码表，返回只读副本。
+-- 供 nova_hooks（Plugin API v2）查询当前打法：方案 id、"quanpin"、"table"，什么都没有时 "zrm"。见 nova_layout。
 local function active_layout(ctx)
     load_table()
-    if not ctx then return "zrm" end
-    if ctx:get_property("nova_layout_type") == "table" then return "table" end
-    if ctx:get_option("quanpin") then return "quanpin" end
-    local gen = ctx:get_property("nova_plugins_gen") or ""
-    if ctx:get_option("zrm") then
-        load_shuangpin("zrm", gen)
-        return "zrm"
-    end
-    local id = ctx:get_property("nova_layout") or ""
-    if id ~= "" and id ~= "zrm" and id ~= "quanpin" then
-        if load_shuangpin(id, gen, ctx:get_property("nova_layout_dir")) then return id end
-    end
-    for _, name in ipairs(LEGACY) do
-        if ctx:get_option(name) and load_shuangpin(name, gen) then return name end
-    end
-    load_shuangpin("zrm", gen)
-    return "zrm"
+    return layouts.resolve(ctx).id
 end
 
 local function sp_pair_to_zrm(pair, layout)
