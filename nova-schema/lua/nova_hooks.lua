@@ -5,7 +5,7 @@
 -- 每个插件目录下有 hook.lua，返回包含可选回调的表：
 --   on_key(key, ctx)              -> true / kAccepted(1) 吃掉按键；0(kRejected) 拒绝；nil/false/kNoop(2) 放行
 --   on_translate(input, seg, ctx) -> 返回候选列表（字符串、{ text, comment, type, ... } 表或 Candidate）
---   on_filter(cands, ctx)         -> 原地修改或返回新的候选列表（此时 nova_tree 已生成，可用 nova.tree 增补备选）
+--   on_filter(cands, ctx)         -> 返回新的候选列表才生效（原地修改无效）；返回 nil 表示不改（此时 nova_tree 已生成，可用 nova.tree 增补备选）
 --   on_commit(text, ctx)          -> 上屏通知
 --   on_idle(ctx)                  -> 用户停顿打字到达 nova.request_idle(ctx, ms) 时触发，随后自动重跑过滤流水线
 --
@@ -15,7 +15,7 @@
 --   nova.storage.{ get(k), set(k, v), all() }（受配额限制的每插件键值持久化）
 --   nova.lookup(zrm_code, limit), nova.lookup_pinyin(pinyin_str, limit)（查主词典与词库插件，单次回调限 64 次）
 --   nova.layout(ctx), nova.sp_to_zrm(str, layout_id), nova.sp_initial(ch, layout_id), nova.sp_keys(layout_id)
---   nova.commit_text(text)（在 on_key / on_idle 中直接上屏文本）
+--   nova.commit_text(text)（只在 on_key / on_idle 中生效，其他回调里返回 false）
 --   nova.clear_composition(ctx)（需在 manifest.yaml 声明 capabilities: clear_composition）
 --   nova.request_idle(ctx, delay_ms), nova.is_idle(ctx)
 --   nova.set_alt_gate({ auto_show = bool, idle_ms = number }), nova.alt_gate_allow(ctx)（多插件保守合并）
@@ -26,6 +26,8 @@
 -- 沙盒与红线强制：
 --   - 仅暴露安全标准库副本、只读 nova 表与受限 ctx 代理，禁止 os/io/package/debug/require/_G 及直接改写 ctx.input/set_property/clear。
 --   - on_filter 存在 nova_tree 时严禁篡改 cands[1] 首选整句；空树改写需声明 capabilities: override_empty_tree。
+--   - nova.tree.add_alts：输入含辅助码（大写或反引号）或任一词块带 x / t 标记时一律拒绝；备选文字与编码去掉控制字符，位置越界即丢弃。
+--   - nova.services 只能共享纯数据（深拷贝，拒绝函数），防止跨插件借用能力与配额。
 --   - 按 manifest.yaml 的 priority 降序（同级保持原序）执行；检测按键/服务冲突并记录在 M._conflicts()。
 --   - 每次调用受 debug.sethook 指令数上限（50,000）与 pcall 保护；超时或报错则记日志并在本代内禁用。
 
@@ -84,6 +86,7 @@ local function run_trusted(fn, ...)
     return table.unpack(res, 2)
 end
 local active_engine = nil
+local active_hook_name = nil  -- 当前正在执行的回调名（nova.commit_text 只允许在 on_key / on_idle 中调用）
 local active_ctx = nil
 local active_translator = nil
 local active_lookup_count = 0
@@ -597,6 +600,22 @@ local function split_str(s, sep)
     return out
 end
 
+-- nova.services 只传纯数据：深拷贝，拒绝函数/userdata/线程，限制嵌套深度。
+local function service_copy(v, depth)
+    local t = type(v)
+    if t == "string" or t == "number" or t == "boolean" or t == "nil" then return v, true end
+    if t ~= "table" or depth > 8 then return nil, false end
+    local out = {}
+    for k, val in pairs(v) do
+        local kt = type(k)
+        if kt ~= "string" and kt ~= "number" then return nil, false end
+        local c, ok = service_copy(val, depth + 1)
+        if not ok then return nil, false end
+        out[k] = c
+    end
+    return out, true
+end
+
 local function tree_blocks(ctx)
     local c = unwrap_ctx(ctx)
     if not c or not c.get_property then return {} end
@@ -627,6 +646,7 @@ local function tree_blocks(ctx)
                     focused = head:find("f", 1, true) ~= nil,
                     overview = head:find("o", 1, true) ~= nil,
                     typo = head:find("t", 1, true) ~= nil,
+                    aux = head:find("x", 1, true) ~= nil,
                     from = tonumber(fields[2]) or 0,
                     to = tonumber(fields[3]) or 0,
                     key = fields[4],
@@ -646,9 +666,18 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     end
     local raw = c:get_property("nova_tree") or ""
     if raw == "" or raw == "\n" then return false end
+    -- 红线（AGENTS.md 一.1.3）由沙盒强制：输入里有辅助码（大写字母或反引号），
+    -- 或任一词块带 x（辅助码筛字）/ t（打错键尾块）标记时，一律不挂备选。
+    local input = c.input or ""
+    if input:find("%u") or input:find("`", 1, true) then return false end
     local lines = split_str(raw, "\n")
+    for _, ln in ipairs(lines) do
+        local fl = ln:match("^([^\t]*)") or ""
+        local fh = fl:match("^([^a]*)") or fl
+        if fh:find("[xt]") then return false end
+    end
     local idx = tonumber(block_idx) or #lines
-    if idx < 1 or idx > #lines then return false end
+    if idx ~= math.floor(idx) or idx < 1 or idx > #lines then return false end
     local fields = split_str(lines[idx], "\t")
     if #fields < 5 then return false end
 
@@ -662,6 +691,11 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     end
 
     local max_alts = (opts and tonumber(opts.max_alts)) or 9
+    max_alts = math.max(1, math.min(9, math.floor(max_alts)))
+    local input_len = #input
+    -- 备选文字与编码不得夹带控制字符（\t \n \31 等），否则会伪造词块树字段或整行。
+    local function clean(v) return (v:gsub("%c", "")) end
+    local function span_ok(v) return v == math.floor(v) and v >= 0 and v <= input_len end
     local added = 0
     for _, item in ipairs(new_alts) do
         if #fields - 5 >= max_alts then break end
@@ -674,6 +708,16 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
             a_to = tonumber(item.to) or b_to
             a_from = tonumber(item.from)
             a_code = type(item.code) == "string" and item.code ~= "" and item.code or nil
+        end
+        if text then text = clean(text) end
+        if a_code then
+            a_code = clean(a_code)
+            if a_code == "" then a_code = nil end
+        end
+        -- 只校验插件自己给的位置；缺省时沿用词块自身的 from/to。
+        if type(item) == "table" then
+            if item.to ~= nil and not (tonumber(item.to) and span_ok(a_to)) then text = nil end
+            if item.from ~= nil and not (a_from and span_ok(a_from) and a_from < a_to) then text = nil end
         end
         if text and text ~= "" and not seen[text] then
             seen[text] = true
@@ -833,6 +877,11 @@ local function make_nova_api(plugin)
         __index = {
             register = function(name, val)
                 if type(name) ~= "string" or name == "" then return false end
+                -- 只允许共享纯数据（字符串/数字/布尔及其嵌套表），不允许函数：
+                -- 否则 B 插件调用 A 导出的函数时会以 A 的能力与配额运行。
+                local copy, ok = service_copy(val, 0)
+                if not ok then return false end
+                val = copy
                 if not services[name] then services[name] = {} end
                 for other_id, entry in pairs(services[name]) do
                     if other_id ~= id and entry.plugin and not entry.plugin.disabled then
@@ -854,7 +903,7 @@ local function make_nova_api(plugin)
                 for _, p in ipairs(plugins) do
                     local entry = bucket[p.id]
                     if entry and not p.disabled then
-                        out[#out + 1] = { plugin_id = p.id, value = entry.value }
+                        out[#out + 1] = { plugin_id = p.id, value = (service_copy(entry.value, 0)) }
                     end
                 end
                 return out
@@ -932,6 +981,10 @@ local function make_nova_api(plugin)
         end,
         commit_text = function(text)
             if type(text) ~= "string" or text == "" or not active_engine or not active_engine.commit_text then
+                return false
+            end
+            -- 只在 on_key / on_idle 里允许直接上屏；on_commit 里上屏会重入，on_translate / on_filter 里上屏会打断候选流程。
+            if active_hook_name ~= "on_key" and active_hook_name ~= "on_idle" then
                 return false
             end
             active_engine:commit_text(text)
@@ -1099,6 +1152,8 @@ local function call_sandboxed(plugin, hook_name, fn, ...)
     active_in_sandbox = true
     active_lookup_count = 0
     active_host_calls = 0
+    local prev_hook_name = active_hook_name
+    active_hook_name = hook_name
     local used_instructions = 0
     local prev_hook, prev_mask, prev_count = debug.gethook()
     local function timeout_hook()
@@ -1112,6 +1167,7 @@ local function call_sandboxed(plugin, hook_name, fn, ...)
     debug.sethook(timeout_hook, "", INSTRUCTION_STEP)
     if host_set_mem_limit then host_set_mem_limit(HOOK_MEM_LIMIT_BYTES) end
     local ok, r1, r2 = pcall(fn, ...)
+    active_hook_name = prev_hook_name
     if host_set_mem_limit then host_set_mem_limit(0) end
     active_in_sandbox = false
     active_paused = false

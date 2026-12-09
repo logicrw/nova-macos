@@ -890,6 +890,63 @@ do
     test_mem_err_unswallowable("mem_xpcall", "xpcall")
 end
 
+-- 10. 沙盒强制：add_alts 清洗控制字符 / 拒绝辅助码与 x、t 块；services 只传纯数据
+do
+    local d = tmp_root .. "/plugin_guard/"
+    mkdir(d)
+    mkdir(tmp_root .. "/user_data/plugin_data")
+    write_file(d .. "manifest.yaml", "id: plugin_guard\ntype: hook\nname: G\nversion: 1.0.0\nauthor: T\nlicense: MIT\nfiles:\n  hook.lua: 00\n")
+    write_file(d .. "hook.lua", [[
+        return {
+            on_filter = function(cands, c)
+                local r1 = nova.tree.add_alts(c, 1, { { text = "伪\t9\t9\tx\t造\n0a0", code = "ab\31cd" } })
+                local r2 = nova.tree.add_alts(c, 1, { { text = "越界", to = 999 } })
+                local fn_ok = nova.services.register("svc_fn", function() return 1 end)
+                local tbl = { a = { "x" } }
+                local tbl_ok = nova.services.register("svc_tbl", tbl)
+                tbl.a[1] = "mutated"
+                local got = nova.services.get("svc_tbl")[1]
+                local ct = nova.commit_text("不该上屏")
+                nova.storage.set("r", tostring(r1) .. "," .. tostring(r2) .. "," .. tostring(fn_ok) .. "," ..
+                    tostring(tbl_ok) .. "," .. tostring(got and got.value.a[1]) .. "," .. tostring(ct))
+                return nil
+            end,
+        }
+    ]])
+    ctx:set_property("nova_user_lua_dir", tmp_root .. "/user_data/")
+    ctx:set_property("nova_hooks", d)
+    ctx:set_property("nova_plugins_gen", "guard_1")
+    ctx.input = "nihz"
+    ctx:set_property("nova_tree", "0a0\t0\t4\tnihz\t你号\31")
+    yield = function() end
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "你号") }), env)
+    local tree = ctx:get_property("nova_tree") or ""
+    check(select(2, tree:gsub("\n", "")) == 0, "add_alts cannot forge extra tree lines")
+    check(tree:find("伪9 9x造0a0", 1, true) == nil and tree:find("伪99x造0a0\031\0314\0310\031abcd", 1, true) ~= nil,
+        "add_alts strips control chars from text and code (tree=" .. tree:gsub("[%c]", "|") .. ")")
+    check(tree:find("越界", 1, true) == nil, "add_alts rejects out-of-range to")
+    local f = assert(io.open(tmp_root .. "/user_data/plugin_data/plugin_guard.tsv", "rb"))
+    local data = f:read("a"); f:close()
+    check(data:find("r\ttrue,false,false,true,x,false", 1, true) ~= nil,
+        "services reject functions, deep-copy data; commit_text refused in on_filter (got " .. data .. ")")
+
+    -- 辅助码（大写）输入：add_alts 一律拒绝
+    ctx.input = "nihzA"
+    ctx:set_property("nova_tree", "0a0\t0\t5\tnihzA\t你号\31")
+    ctx:set_property("nova_plugins_gen", "guard_2")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 5, "你号") }), env)
+    check((ctx:get_property("nova_tree") or ""):find("伪", 1, true) == nil, "add_alts refused while aux code typed")
+
+    -- 词块树含 x / t 标记：add_alts 一律拒绝
+    for _, fl in ipairs({ "0xa0", "0ta0" }) do
+        ctx.input = "nihzwo"
+        ctx:set_property("nova_tree", "0a0\t0\t4\tnihz\t你号\31\n" .. fl .. "\t4\t6\two\t我\31")
+        ctx:set_property("nova_plugins_gen", "guard_" .. fl)
+        hooks.filter.func(stream({ Candidate("sentence", 0, 6, "你号我") }), env)
+        check((ctx:get_property("nova_tree") or ""):find("伪", 1, true) == nil, "add_alts refused when tree has " .. fl)
+    end
+end
+
 hooks.processor.fini(env)
 os.execute('rm -rf "' .. tmp_root .. '"')
 
