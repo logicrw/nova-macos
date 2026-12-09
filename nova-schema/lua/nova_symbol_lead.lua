@@ -6,7 +6,8 @@
 --   /fh          字母能接成某个分类名的开头就继续收，整串是分类名时出这个分类的符号（nova_phrases）。
 --   /ni          接不上任何分类名：先上屏「、」，再把 / 后面打的字母当普通按键重新打一遍 —— /nihao 得到「、你好」。
 --   / 后接数字、标点：先上屏「、」，再照常处理这个键；// 是「、」加一个新的 /。
---   /fh 后接标点：先上屏第一个候选（没有候选就上屏「、」），再处理这个键。数字、空格、回车、退格、Esc 照常。
+--   /fh 后接标点：先上屏第一个候选（没有候选就上屏「、」），再处理这个键。数字、空格、回车、退格、Esc 照常
+--   （打了一半没有候选时，如 /sh，空格原样上屏 /sh、数字不起作用，和拼音没有候选时一样）。
 -- 输入框里已经有拼音时按 /，和原来一样，不归这里管。
 
 local phrases_ok, phrases = pcall(require, "nova_phrases")
@@ -66,8 +67,9 @@ end
 -- 让它接着走后面的处理器；谁都不要时交给应用（空输入时的数字、英文标点下的符号就是这样上屏的）。
 local function commit_and_replay(env, text, letters)
     local ctx = env.engine.context
-    ctx:clear()
+    -- 先上屏再清空：标点暂存开着时，commit_text 会连同暂存的前文一起上屏；先 clear 会把暂存前文也清掉。
     env.engine:commit_text(text)
+    ctx:clear()
     for c in (letters or ""):gmatch("%l") do env.engine:process_key(KeyEvent(c)) end
 end
 

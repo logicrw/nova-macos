@@ -30,7 +30,7 @@ cat > "$T/t.cc" <<'EOF'
 #include <thread>
 #include "librime/src/rime_api.h"
 static RimeApi* api; static RimeSessionId sid; static int failures = 0;
-static std::string commits, P, U;
+static std::string commits, P, U, S, HOOKS;
 static bool handled = false;  // 最后一个键引擎吃没吃；没吃的键由应用自己插入
 static void key(int k) {
   handled = api->process_key(sid, k, 0);
@@ -76,11 +76,12 @@ static void reset(const std::string& punct, const char* layout = "zrm", bool qua
   api->set_option(sid, "ascii_mode", False);
   api->set_option(sid, "ascii_punct", False);
   api->set_option(sid, "english", False);
-  api->set_option(sid, "zrm", quanpin ? False : True);
+  api->set_option(sid, "zrm", std::string(layout) == "zrm" ? True : False);
   api->set_option(sid, "quanpin", quanpin ? True : False);
   api->set_property(sid, "nova_layout", layout);
   api->set_property(sid, "nova_layout_type", "");
-  api->set_property(sid, "nova_layout_dir", "");
+  api->set_property(sid, "nova_layout_dir", (std::string(layout) == "mspy" ? S + "/plugins/mspy/" : std::string()).c_str());
+  api->set_property(sid, "nova_hooks", "");
   api->set_property(sid, "nova_keymap_dirs", "");
   api->set_property(sid, "nova_punct_dirs", punct.c_str());
   api->set_property(sid, "nova_user_lua_dir", U.c_str());
@@ -96,7 +97,7 @@ int main(int argc, char** argv) {
   tr.app_name = "rime.symplug";
   api->setup(&tr); api->initialize(&tr); api->join_maintenance_thread();
   sid = api->create_session(); api->select_schema(sid, "nova");
-  P = argv[4]; U = argv[2];
+  P = argv[4]; U = argv[2]; S = argv[5]; HOOKS = argv[6];
   for (int i = 0; i < 60 && prop("nova_lm_ready") != "1"; ++i) {
     key('a'); std::this_thread::sleep_for(std::chrono::milliseconds(50)); key(0xff08);
   }
@@ -196,6 +197,36 @@ int main(int argc, char** argv) {
   keys("/fh");
   expect("s_table_fh", first(), "©");
 
+  // 打了一半、没有候选（/sh 是 shrug 的开头）：空格原样上屏，数字不起作用，和拼音没有候选时一样。
+  reset(all); keys("/sh");
+  expect("s_partial_input", input(), "/sh");
+  key(' ');
+  expect("s_partial_space_raw", commits + "|" + input(), "/sh|");
+  reset(all); keys("/sh1");
+  expect("s_partial_digit_ignored", commits + "|" + input(), "|/sh");
+
+  // 别家双拼（微软双拼，o 是零声母键）：/ 引导照常；datetime 改回 o 时 orq 整段交给插件。
+  reset(all, "mspy"); keys("/nihk"); key(' ');
+  expect("s_mspy_nihao", commits, "、你好");
+  reset(all, "mspy"); keys("/fh");
+  expect("s_mspy_fh", first(), "©");
+  lead("datetime", nullptr);
+  reset(all, "mspy"); keys("orq");
+  expect_match("o_mspy_orq_date", first(), is_iso_date(first()));
+  lead("datetime", "slash");
+
+  // 全开市场钩子插件：/ 引导的输入不能让任何钩子报错被停用。
+  reset(all);
+  api->set_property(sid, "nova_hooks", HOOKS.c_str());
+  api->set_property(sid, "nova_plugins_gen", std::to_string(++gen).c_str());
+  keys("/fh"); key(' ');
+  expect("s_hooks_fh", commits, "©");
+  commits.clear(); keys("/nihk"); key(' ');
+  expect("s_hooks_nihao", commits, "、你好");
+  commits.clear(); keys("//"); key(0xff1b);
+  expect("s_hooks_double_slash", commits, "、");
+  api->set_property(sid, "nova_hooks", "");
+
   // 标点暂存：暂存的子句和 / 引导的符号一起上屏。
   reset(all);
   api->set_property(sid, "nova_keymap_dirs", (P + "/pending-punctuation/").c_str());
@@ -204,6 +235,8 @@ int main(int argc, char** argv) {
   expect("s_pending_staged", prop("nova_pending_prefix"), "你好，");
   keys("/fh"); key(' ');
   expect("s_pending_then_symbol", commits, "你好，©");
+  commits.clear(); keys("nihk,/nihk"); key(' ');
+  expect("s_pending_then_break", commits, "你好，、你好");
 
   api->clear_composition(sid);
   api->destroy_session(sid); api->finalize();
@@ -212,4 +245,15 @@ int main(int argc, char** argv) {
 }
 EOF
 clang++ -std=c++17 -O2 "$T/t.cc" -I"$ROOT" -L"$FW" -lrime.1 -Wl,-rpath,"$FW" -o "$T/t"
-"$T/t" "$T/shared" "$T/user" "$T/log" "$PLUGINS" 2>/dev/null
+HOOKS=""
+for id in idle-reveal abbrev-memory sp-jianpin sp-typo-adjacent sp-typo-swap sp-tail-initial last-word-alts game-banter rmb-uppercase; do
+  [ -f "$PLUGINS/$id/hook.lua" ] && HOOKS+="$PLUGINS/$id/"$'\n'
+done
+rc=0
+"$T/t" "$T/shared" "$T/user" "$T/log" "$PLUGINS" "$SS" "$HOOKS" 2>/dev/null || rc=$?
+if grep -rh "nova_hooks: disabled" "$T/log" 2>/dev/null | head -5 | grep -q .; then
+  echo "FAIL [hooks_not_disabled]:"; grep -rh "nova_hooks: disabled" "$T/log" | head -5; rc=1
+else
+  echo "PASS [hooks_not_disabled]"
+fi
+exit $rc
