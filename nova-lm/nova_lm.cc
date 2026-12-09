@@ -1908,7 +1908,7 @@ class NovaLmFilter : public rime::Filter {
       for (const auto &[s, v] : *scored) s1_z += std::exp((double)(v - s1_best));
       if (s1_z > 0.0) {
         for (const auto &blk : blocks) {
-          if (blk.chosen || blk.aux || blk.abbr || blk.focus || (blk.frozen && !repick_frozen_)) continue;
+          if (blk.chosen || blk.aux || blk.abbr || (blk.frozen && !repick_frozen_)) continue;
           std::unordered_map<u32string, double> mass;
           std::unordered_map<u32string, std::pair<double, u32string>> shown;
           for (const auto &[s, v] : *scored) {
@@ -4438,7 +4438,7 @@ class NovaLmFilter : public rime::Filter {
     vector<std::pair<size_t, Block *>> recent;
     if (can_repick && de_margin_ >= 0)
       for (auto &blk : blocks) {
-        if (blk.chosen || blk.aux || blk.focus || blk.frozen) continue;
+        if (blk.chosen || blk.aux || blk.frozen) continue;
         for (size_t k = blk.a; k < blk.b; k++) {
           if (keys[k] != "de" || !is_de(top[k])) continue;
           if (k + kDeWindow >= top.size()) {
@@ -4708,8 +4708,11 @@ class NovaLmFilter : public rime::Filter {
       const bool user_soft_override = blk.user && !m.lexicon.empty() &&
                                       m.lexicon.count(cur) > 0 && m.lexicon.count(target) > 0 &&
                                       blk.conf < 0.05f && (has_map || alt_mass > 0.85);
+      // A focused block is repicked like an unfocused one: focusing (Tab, or the automatic move to the next block after
+      // choosing one) must not flip its text back to the decoder's (器 -> 其). Its paged alternatives still come from
+      // nova_sentences unchanged (see the blk.focus branch below); blocks the user chose stay protected (chosen).
       if (has_map) {
-        if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) && !blk.focus &&
+        if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) &&
             !tail_real_word_guard && !mid_scatter_guard && target.size() == cur.size() && target != cur) {
           top.replace(blk.a, cur.size(), target);
           retext(blk, target);
@@ -4720,7 +4723,7 @@ class NovaLmFilter : public rime::Filter {
         }
         continue;
       }
-      if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) && !blk.focus &&
+      if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) &&
           (!blk.frozen || repick_frozen_) && !tail_real_word_guard && !mid_scatter_guard && blk.alt.size() == cur.size() &&
           blk.conf < repick_tau_ && alt_mass > blk.conf) {
         top.replace(blk.a, cur.size(), blk.alt);

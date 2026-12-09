@@ -1,7 +1,9 @@
 #!/bin/bash
 # 聚焦选词后焦点挪到下一块（nova_tree_keys 的 choose + nova_sentences 的 nova_focus_next）实机回放：
 #   1. Tab 聚焦第一块，数字键选一个整块备选：焦点落在右边下一块的块尾（按重新解码后的新树），整块选中；
-#   2. 再 Tab 到最后一块选词：退出焦点（光标回到末尾）。
+#   2. 再 Tab 到最后一块选词：退出焦点（光标回到末尾）；
+#   3. 聚焦不改块的文字：Tab 聚焦前后各块的字一样；切词（qxciqi）选「切」「词」后焦点跳到最后一块，仍是模型选的「器」
+#      （以前聚焦的块模型不管，退回解码器的「其」）。
 # 不碰 ~/Library/NovaSquirrel，独立临时目录，退出即清理。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -101,6 +103,24 @@ int main(int argc, char** argv) {
   expect("last_block_has_whole_alt", last_pick >= 1, std::to_string(last_pick));
   key('0' + last_pick);
   expect("pick_last_block_exits_focus", prop("nova_cursor").empty(), "cursor='" + prop("nova_cursor") + "'");
+
+  // 3. 聚焦不改字。
+  auto texts = [](const std::vector<Block>& t) { std::string s; for (auto& b : t) s += b.text + "|"; return s; };
+  for (const char* in : {"qxciqi", "uvpyhfhkuvpy", "gvdhannqfhzl", "wodexyyu"}) {
+    api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1");
+    for (const char* s = in; *s; ++s) key((unsigned char)*s);
+    auto before = tree();
+    key(0xff09);
+    auto after = tree();
+    expect((std::string("tab_keeps_text_") + in).c_str(), texts(before) == texts(after), texts(before) + " -> " + texts(after));
+  }
+  api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1");
+  for (const char* s = "qxciqi"; *s; ++s) key((unsigned char)*s);
+  key(0xff50); key(0xff09); key('1'); key('['); key('3');
+  auto t3 = tree();
+  std::string focused_text;
+  for (auto& b : t3) if (b.flags.find('f') != std::string::npos) focused_text = b.text;
+  expect("advance_keeps_model_text", focused_text == "器", dump(t3));
   api->destroy_session(sid); api->finalize();
   if (failures) { std::printf("FAILED %d\n", failures); return 1; }
   std::printf("ALL focus-advance checks PASSED\n");
