@@ -7,6 +7,7 @@ local bounds = require("nova_bounds")
 local dicts = require("nova_dicts")
 local learned = require("nova_learned")
 local quanpin = require("nova_quanpin")
+local hotkeys = require("nova_hotkeys")
 
 local MAX_WORD_SYLLABLES = 6   -- 一次查询覆盖的最长词
 local WORDS_PER_SPAN = 6       -- 每段保留的词数
@@ -2135,7 +2136,9 @@ local function func(input, env)
             end
             -- 非全拼只打了一个字母：还没有词块，面板不显示，输入框里也只留这个字母。
             -- 全拼的单字母已经是待定 token，会正常出候选。
-            if tokens and #tokens == 0 and not typo then
+            -- 键位插件写了 sp_single_letter: true（市场插件「双拼单字母候选」）时照常给普通候选列表：
+            -- 引擎按这个键补全出的字（a 出「按、安、哎」），空格上屏第一个。
+            if tokens and #tokens == 0 and not typo and not hotkeys.sp_single_letter(context) then
                 tree = "\n"
                 shown = Candidate("raw", seg._start, seg._end, pending, "")
             end
