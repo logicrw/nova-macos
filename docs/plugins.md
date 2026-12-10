@@ -450,7 +450,7 @@ aaaa	工
 | `tau` | `0.x` 形式的小数，在 (0, 1) 之间 | **生效**（仅主模型）。块的份额低于它就标橙。不写时用 `nova.schema.yaml` 的 `nova_lm/tau`，默认 **0.075** |
 | `repick_tau` | 同上 | **生效**（仅主模型）。某块另一种写法份额更大、而当前写法份额低于它时，直接换成那种写法。不写时默认 **0.2** |
 | `reranker_weight` | 0–5 的数字 | **生效**（仅重排模型），见下文。不写时默认 **1.0** |
-| `arch` | `gpt2` \| `llama` \| `qwen2` \| `qwen3` \| `qwen35` | **只用于显示**：插件中心详情里的「架构」，不写时显示 `gpt2`。引擎用的是 GGUF 的 `general.architecture` |
+| `arch` | `gpt2` \| `llama` \| `qwen2` \| `qwen3` \| `qwen35` | **只作记录**：插件中心不显示，引擎也不读，可以不写。引擎用的是 GGUF 的 `general.architecture` |
 | `eval` | 不校验内容 | **只用于显示**：插件中心详情里只显示 `dataset`、`exact`、`strict` 三项。Nova 不核实 |
 | `tokenizer` | 插件内的文件名，必须列在 `files:` 里 | **不使用**。引擎和插件中心都不读 |
 | `context` | 正整数 | **不使用**。和引擎配置 `nova_lm/context`（上文字数，默认 30）无关 |
@@ -514,7 +514,7 @@ version: 1.0.0
 author: Nova Community
 license: Apache-2.0
 min_nova: 1.0.6
-arch: qwen3              # 只用于在插件中心显示；引擎按 GGUF 元数据加载
+arch: qwen3              # 只作记录，可以不写；引擎按 GGUF 元数据加载
 reranker_weight: 1.0
 eval:                    # 只能写一组；对比数字放 README.md
   dataset: nova-eval v1
@@ -558,7 +558,7 @@ files:
 - 插件中心（`1.0.6`）：
   - 独立应用 `NovaSquirrel.app/Contents/Helpers/NovaPlugins.app`，输入法进程本身不联网。
   - 顶栏分「已安装」和「插件市场」，可以按类型筛选和搜索。
-  - 详情里显示插件元信息和 `README.md`；模型插件另外显示架构、大小和自报的评测成绩。
+  - 详情里显示插件元信息和 `README.md`；模型插件另外显示大小和自报的评测成绩。
   - 正在用的插件关不掉；内置插件不能删除。
   - 校验没通过时，在这里列出原因。
 

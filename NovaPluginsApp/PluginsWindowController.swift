@@ -802,7 +802,6 @@ final class PluginsCenterViewController: NSViewController,
     if !plugin.license.isEmpty { metaRows.append(metaRow("许可", value: plugin.license)) }
     if !plugin.source.isEmpty { metaRows.append(metaRow("来源", value: plugin.source)) }
     if plugin.type == "model" {
-      if !plugin.modelArch.isEmpty { metaRows.append(metaRow("架构", value: plugin.modelArch, monospace: true)) }
       metaRows.append(metaRow("大小", value: PluginCenterStore.formatBytes(plugin.modelSizeBytes)))
       if !plugin.modelEval.isEmpty { metaRows.append(metaRow("评测", value: plugin.modelEval)) }
     }
