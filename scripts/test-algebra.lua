@@ -94,6 +94,20 @@ assert(#units_lue == 1 and units_lue[1].raw == "lue" and units_lue[1].code == T.
 assert(q.pinyin_to_zrm("nue dai") == T.code["nve"] .. T.code["dai"], "pinyin_to_zrm should support nue alias")
 assert(q.pinyin_to_zrm("lue guo") == T.code["lve"] .. T.code["guo"], "pinyin_to_zrm should support lue alias")
 
+-- ü typed as v after j/q/x/y: jv -> ju, xve -> xue, qvan -> quan, yvn -> yun (nova-windows#32).
+-- Same single unit as the canonical spelling; never corrected to nv (女) as an adjacent-key typo.
+for _, case in ipairs({ { "jv", "ju" }, { "qv", "qu" }, { "xv", "xu" }, { "yv", "yu" }, { "jve", "jue" },
+                        { "xve", "xue" }, { "qvan", "quan" }, { "xvan", "xuan" }, { "yvan", "yuan" }, { "jvn", "jun" },
+                        { "qvn", "qun" }, { "yvn", "yun" } }) do
+    local units = q._tokenize(case[1], "", false, "quanpin", groups0)
+    assert(#units == 1 and units[1].raw == case[1] and units[1].code == T.code[case[2]] and units[1].syl == case[2],
+        case[1] .. " should segment as single syllable " .. case[2])
+end
+local units_xvexiao = q._tokenize("xvexiao", "", false, "quanpin", groups0)
+assert(#units_xvexiao == 2 and units_xvexiao[1].syl == "xue" and units_xvexiao[2].raw == "xiao",
+    "xvexiao should segment as xue + xiao")
+assert(q.pinyin_to_zrm("qv nian") == T.code["qu"] .. T.code["nian"], "pinyin_to_zrm should support qv alias")
+
 -- 3. Hot-reload with updated rules.tsv and bumped nova_plugins_gen.
 write_rules("initial\tf\th\n")
 context.properties.nova_plugins_gen = "2"

@@ -49,9 +49,18 @@ local GARBAGE = -40.0
 local ABBREV = -20.0
 -- 简拼音节编码里跟在声母键后面的通配符，和 nova.schema.yaml 的 abbrev 规则一致。
 local WILDCARD = "V"
--- 全拼常见无两点别名：词库与自然码按 v 记 ü（nve/lve），用户输入 nue/lue 直接等价映射，
--- 避免被 Viterbi 切成 nu+e（怒阿/努额）或 lu+e（卤鹅/路额）。
+-- 全拼常见别名，切分时和正规拼法当成同一个音节：
+-- ① 无两点：词库与自然码按 v 记 ü（nve/lve），用户输入 nue/lue 直接等价映射，
+--    避免被 Viterbi 切成 nu+e（怒阿/努额）或 lu+e（卤鹅/路额）。
+-- ② 按发音打 ü：j/q/x/y 后面的 ü 规范写作 u，很多人习惯按发音打 v（jv 居、xve 学、qvan 全、yvn 云），
+--    等价成 ju/xue/quan/yun。这些拼法本来都不合法（没有 v 开头的音节，j/q/x/y 也不会在音节末尾），
+--    合法输入的切分不受影响；不加的话 jv 会被当成按错邻键纠成 nv（女）。
 local SYLL_ALIAS = { nue = "nve", lue = "lve" }
+for _, initial in ipairs({ "j", "q", "x", "y" }) do
+    for _, final in ipairs({ "", "e", "an", "n" }) do
+        SYLL_ALIAS[initial .. "v" .. final] = initial .. "u" .. final
+    end
+end
 
 -- 模糊音。只在全拼层展开：合法音节保留用户打的码，另外发布同字节长的变体码，
 -- 由 nova_sentences 在查询时合并。分组名和 nova.schema.yaml 的开关一致。
@@ -341,6 +350,15 @@ local function load_table()
         -- 不提前猜成某个完整音节。
         T.prefix_code[prefix] = T.code[best[prefix]]:sub(1, 1)
     end
+    -- 别名打到一半（xvan 打到 xv、xva）按对应正规拼法的前缀（xu、xua）算，不会先被切成 xu + a。
+    for alias, canon in pairs(SYLL_ALIAS) do
+        for i = 2, #alias do
+            local a, c = alias:sub(1, i), canon:sub(1, i)
+            if not T.lp[a] and T.lp[c] then
+                T.lp[a], T.prefix_code[a], T.prefix_syl[a] = T.lp[c], T.prefix_code[c], T.prefix_syl[c]
+            end
+        end
+    end
     -- 每个前缀只留最常用的几个补全音节，待定音节猜主码和备选时用。
     for _, list in pairs(T.prefix_syl) do
         table.sort(list, function(a, b) return T.uni[a] > T.uni[b] end)
@@ -560,7 +578,8 @@ local function segment(text, prev, after_abbr, fuzzy, partial, at_start)
         -- 按前缀总频率算会偏向后面还有字母：enen 会切成 e + nen(g)，打不出「嗯嗯」。
         -- 已经能以完整音节收尾时，不让单字母待定尾巴（n/g/r）把它拆散：
         -- 否则 yigen / lianggen / suoyin / namen 会因为 yi+ge、suo+yi 词频太高被拆成 yi+ge+n，打不出「一根」「索引」。
-        if lp and not T.code[part] and not (clean_end and #part == 1) then
+        -- 别名（xv 是 xu）本身就是完整音节，和正规拼法一样不算没打完。
+        if lp and not T.code[SYLL_ALIAS[part] or part] and not (clean_end and #part == 1) then
             for last, entry in pairs(best[i]) do
                 if not top or entry[1] + lp > top then top, top_i, top_last, top_part = entry[1] + lp, i, last, part end
             end
