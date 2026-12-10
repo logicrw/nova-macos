@@ -59,6 +59,8 @@ struct SquirrelApp {
           // 原始字母行：NOVA_PREVIEW_LETTERS=字母，NOVA_PREVIEW_CURSOR=光标位置。
           content.letters = environment["NOVA_PREVIEW_LETTERS"] ?? ""
           content.cursor = Int(environment["NOVA_PREVIEW_CURSOR"] ?? "") ?? content.letters.count
+          // 音节空隙：NOVA_PREVIEW_BREAKS=2,4（第几个字母之前）。
+          content.letterBreaks = (environment["NOVA_PREVIEW_BREAKS"] ?? "").split(separator: ",").compactMap { Int($0) }
           panel.update(content)
           if let view = panel.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)

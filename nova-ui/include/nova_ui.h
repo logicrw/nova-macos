@@ -122,6 +122,10 @@ typedef struct {
    * has_letter_cursor 为 0 时按 cursor 和 letter_map 换算（清零的内容就是这样）。来自属性 nova_qp_caret，见 lua/nova_quanpin.lua。 */
   int has_letter_cursor;
   int letter_cursor;
+  /* 字母行里音节之间留空隙的位置（第几个字母之前，拼音位置），从小到大。只影响画法：
+   * 字母、光标位置和点字母的结果都不变。由 nova_ui_assemble 按引擎编码切出音节填写；为空时不留空隙。 */
+  const int* letter_breaks;
+  int letter_break_count;
 } NovaUIContent;
 
 /* ---- nova_tree 解析 ---- */

@@ -221,6 +221,50 @@ double nova_ui_font_size(NovaUIFont font, double body) {
   }
 }
 
+// 字母行的音节空隙。code 是引擎里的编码（自然码两键一个音节；简拼写成「声母键 + V」；
+// 音节后面的大写字母、反引号加小写字母是辅助码，算在这个音节里）。按词块切：英文块（e）和
+// 打错键的原样字母（t）里面不切；块和块之间、块和后面没打完的字母之间总有空隙。返回拼音位置（经 letter_map 换算），去重、从小到大。
+static std::vector<int> LetterBreaks(const std::string& code, const NovaUITree& tree, const std::vector<int>& map,
+                                     const std::string& letters) {
+  auto lower = [](char c) { return (c >= 'a' && c <= 'z') || c == ';'; };
+  auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
+  const int n = static_cast<int>(code.size());
+  std::vector<int> code_breaks;
+  for (size_t b = 0; b < tree.blocks.size(); b++) {
+    const NovaUIBlock& block = tree.blocks[b];
+    const int from = std::max(0, block.from), to = std::min(n, block.to);
+    if (from > 0) code_breaks.push_back(from);
+    if (to > from && to < n) code_breaks.push_back(to);  // 后面还有字母（没打完的音节也算）
+    const std::string flags = block.flags ? block.flags : "";
+    if (nova::Contains(flags, 'e') || nova::Contains(flags, 't')) continue;
+    int i = from;
+    while (i < to) {
+      if (!lower(code[i])) { i++; continue; }  // 撇号等分隔符本身就把音节隔开了
+      if (i > from) code_breaks.push_back(i);
+      int j = i + 1;
+      if (j < to && (lower(code[j]) || code[j] == 'V')) j++;
+      while (j < to && upper(code[j])) j++;
+      if (j < to && code[j] == '`') {
+        j++;
+        for (int k = 0; k < 2 && j < to && code[j] >= 'a' && code[j] <= 'z'; k++) j++;
+      }
+      i = j;
+    }
+  }
+  std::sort(code_breaks.begin(), code_breaks.end());
+  std::vector<int> out;
+  const int letter_count = static_cast<int>(letters.size());
+  for (int p : code_breaks) {
+    int at = map.empty() ? p : map[std::min(std::max(p, 0), static_cast<int>(map.size()) - 1)];
+    if (at <= 0 || at >= letter_count) continue;
+    // 前面已经是撇号或空格（用户自己打的分隔）：不再留空隙。
+    if (letters[at - 1] == '\'' || letters[at - 1] == ' ' || letters[at] == '\'' || letters[at] == ' ') continue;
+    if (!out.empty() && out.back() >= at) continue;
+    out.push_back(at);
+  }
+  return out;
+}
+
 // 决定显示树还是普通列表、字母行显示什么。
 NovaUIContentHandle* nova_ui_assemble(const NovaUIAssembleInput* in) {
   auto str = [](const char* s) { return std::string(s ? s : ""); };
@@ -322,6 +366,10 @@ NovaUIContentHandle* nova_ui_assemble(const NovaUIAssembleInput* in) {
     }
   }
 
+  if (!code.empty() && !h->letters.empty() && !h->tree.blocks.empty()) {
+    h->letter_breaks = LetterBreaks(code, h->tree, h->letter_map, h->letters);
+  }
+
   NovaUIContent& v = h->view;
   v.preedit = h->preedit.c_str();
   v.sel_location = in->sel_location;
@@ -337,6 +385,8 @@ NovaUIContentHandle* nova_ui_assemble(const NovaUIAssembleInput* in) {
   v.highlighted = in->highlighted;
   v.has_letter_cursor = letter_cursor >= 0 ? 1 : 0;
   v.letter_cursor = letter_cursor >= 0 ? letter_cursor : 0;
+  v.letter_breaks = h->letter_breaks.data();
+  v.letter_break_count = static_cast<int>(h->letter_breaks.size());
   return h;
 }
 

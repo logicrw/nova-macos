@@ -756,6 +756,88 @@ static void TestRefinedBadge() {
   nova_ui_tree_free(tr);
 }
 
+// 字母行的音节空隙：nova_ui_assemble 按引擎编码切音节，排版时在空隙处让出半个字母宽。
+static std::vector<int> Breaks(const char* input, const std::string& tree, const char* raw = nullptr,
+                               const char* map = nullptr) {
+  const char* texts[] = {"x"};
+  const char* comments[] = {""};
+  NovaUIAssembleInput in = {};
+  in.input = input;
+  in.prop_tree = tree.c_str();
+  in.num_candidates = 1;
+  in.count = 1;
+  in.texts = texts;
+  in.comments = comments;
+  in.prop_qp_raw = raw;
+  in.prop_qp_map = map;
+  Assembled a(in);
+  return std::vector<int>(a.v->letter_breaks, a.v->letter_breaks + a.v->letter_break_count);
+}
+
+static void TestLetterBreaks() {
+  using V = std::vector<int>;
+  // 自然码：一块里两个音节、两块之间都隔开
+  CHECK(Breaks("wodeni", Line("0", 0, 4, "wode", "我的") + Line("0", 4, 6, "ni", "你")) == V({2, 4}));
+  // 辅助码跟在音节后面，不单独隔开（大写、反引号两种）
+  CHECK(Breaks("niREhk", Line("0", 0, 6, "niREhk", "你好")) == V({4}));
+  CHECK(Breaks("ni`rehk", Line("0", 0, 7, "ni`rehk", "你好")) == V({5}));
+  // 简拼（声母键 + V）：别家双拼、混输时字母行是用户打的键，按 nova_qp_map 换算：wm -> w m
+  CHECK(Breaks("wVmV", Line("0", 0, 4, "wVmV", "我们"), "wm", "0,0,1,1,2") == V({1}));
+  // 全拼：拼音 nihao，编码 nihk -> ni hao
+  CHECK(Breaks("nihk", Line("0", 0, 4, "nihk", "你好"), "nihao", "0,0,2,2,5") == V({2}));
+  // 没打完的音节不在词块里，也和前面隔开：cha c
+  CHECK(Breaks("iai", Line("0", 0, 2, "ia", "查"), "chac", "0,0,3,4") == V({3}));
+  // 用户自己打了撇号：不再加空隙
+  CHECK(Breaks("woni", Line("0", 0, 2, "wo", "我") + Line("0", 2, 4, "ni", "你"), "wo'ni", "0,1,2,4,5").empty());
+  // 英文块（e）、打错键的原样字母（t）里面不切
+  CHECK(Breaks("github", Line("0ea0", 0, 6, "github", "github")).empty());
+  CHECK(Breaks("woxyzq", Line("0", 0, 2, "wo", "我") + Line("0t", 2, 6, "xyzq", "xyzq")) == V({2}));
+  // 只有一个字母（树是空行）：没有空隙
+  CHECK(Breaks("w", "\n").empty());
+
+  // 排版：字母宽 8，空隙 4。woni 在 2 前面有空隙：n 从 18 + 2*8 + 4 开始
+  std::string tree = Line("0", 0, 2, "wo", "我") + Line("0f", 2, 4, "ni", "你");
+  NovaUITree* t = nova_ui_tree_parse(tree.c_str());
+  NovaUIContent c = ContentFromTree(t);
+  c.letters = "woni";
+  int br[] = {2};
+  c.letter_breaks = br;
+  c.letter_break_count = 1;
+  c.cursor = 2;
+  {
+    Laid L(c, 15, false, false, 900, false);
+    CHECK_NEAR(L.v->boxes[0].rect.width, 4 * 8 + 4 + 16);  // 底多出一个空隙
+    CHECK_NEAR(L.v->boxes[2].rect.x, 18 + 2 * 8 + 4 + 1);  // 第二块的线从 n 的左边开始
+    CHECK_NEAR(L.v->boxes[2].rect.width, 2 * 8 - 2);
+    double xs[4];
+    int k = 0;
+    for (int i = 0; i < L.v->hit_count; i++)
+      if (L.v->hits[i].action == NOVA_ACTION_CURSOR && k < 4) xs[k++] = L.v->hits[i].rect.x;
+    CHECK(k == 4);
+    CHECK_NEAR(xs[1], 18 + 8);
+    CHECK_NEAR(xs[2], 18 + 2 * 8 + 4);
+    // 光标在空隙上（第 2 个字母之前）：画在空隙正中，x = 18 + 16 + 2 - 1
+    for (int i = 0; i < L.v->box_count; i++)
+      if (L.v->boxes[i].color == NOVA_COLOR_FOCUS && L.v->boxes[i].radius == 1) CHECK_NEAR(L.v->boxes[i].rect.x, 18 + 16 + 2 - 1);
+  }
+  {
+    // 一块盖住两个音节（wode 我的）：线连着画过空隙
+    std::string one = Line("0", 0, 4, "wode", "我的");
+    NovaUITree* t1 = nova_ui_tree_parse(one.c_str());
+    NovaUIContent d = ContentFromTree(t1);
+    d.letters = "wode";
+    d.letter_breaks = br;
+    d.letter_break_count = 1;
+    d.cursor = 4;
+    Laid L(d, 15, false, false, 900, false);
+    CHECK_NEAR(L.v->boxes[1].rect.width, 4 * 8 + 4 - 2);
+    for (int i = 0; i < L.v->box_count; i++)
+      if (L.v->boxes[i].color == NOVA_COLOR_FOCUS && L.v->boxes[i].radius == 1) CHECK_NEAR(L.v->boxes[i].rect.x, 18 + 4 * 8 + 4 - 1);
+    nova_ui_tree_free(t1);
+  }
+  nova_ui_tree_free(t);
+}
+
 int main() {
   TestParse();
   TestPalette();
@@ -765,6 +847,7 @@ int main() {
   TestRefinedBadge();
   TestLayoutOverviewAndPage();
   TestLayoutLetters();
+  TestLetterBreaks();
   TestLayoutList();
   TestTheme();
   TestThemeFiles();
