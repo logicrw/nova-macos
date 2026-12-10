@@ -4,11 +4,12 @@
     <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <os-version min="13.0"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
     <choices-outline>
         <line choice="nova"/>
     </choices-outline>
     <choice id="nova" visible="false">
         <pkg-ref id="im.nova.inputmethod.NovaSquirrel"/>
     </choice>
-    <pkg-ref id="im.nova.inputmethod.NovaSquirrel" version="VERSION" onConclusion="RequireLogout">nova-component.pkg</pkg-ref>
+    <pkg-ref id="im.nova.inputmethod.NovaSquirrel" version="VERSION" onConclusion="None">nova-component.pkg</pkg-ref>
 </installer-gui-script>

@@ -39,7 +39,7 @@ IDENTITY="${NOVA_INSTALLER_IDENTITY:-$(security find-identity -v \
 PKG="$OUT/Nova-$VERSION.pkg"
 SIGN=()
 if [ -n "$IDENTITY" ]; then SIGN=(--sign "$IDENTITY" --timestamp); else echo "没有 Developer ID Installer 证书，安装包不签名。"; fi
-productbuild --distribution "$OUT/distribution.xml" --package-path "$OUT" ${SIGN[@]+"${SIGN[@]}"} "$PKG"
+productbuild --distribution "$OUT/distribution.xml" --resources "$PKGDIR/resources" --package-path "$OUT" ${SIGN[@]+"${SIGN[@]}"} "$PKG"
 rm -rf "$STAGE" "$OUT/nova-component.pkg" "$OUT/distribution.xml"
 
 if [ -n "$IDENTITY" ] && [ -n "${NOVA_NOTARY_PROFILE:-}" ]; then

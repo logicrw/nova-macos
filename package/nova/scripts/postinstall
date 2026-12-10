@@ -19,7 +19,7 @@ if [ -n "$login_user" ] && [ "$login_user" != "root" ]; then
   # 在用户会话里留一个后台进程：等安装器退出后再注册、启用一次，并核对 Nova 在不在列表里。
   # 输出全部重定向，脚本不用等它；结果写进日志目录的 nova-install.log。
   as_user /usr/bin/nohup "$BIN" --finish-install < /dev/null > /dev/null 2>&1 &
-  # 安装结束会要求注销（distribution.xml 的 RequireLogout）。macOS 重新登录后才认新装的输入法，
+  # 安装器结束页只有「关闭」；关掉后 --finish-install 弹窗问「重启系统 / 稍后重启」。macOS 重新登录后才认新装的输入法，
   # 但不会自动把它加进列表。放一个一次性的 LaunchAgent：下次登录时启用并选中 Nova，然后删掉自己。
   # Nova 被卸掉了也照样删掉自己。
   agent_label="im.nova.inputmethod.NovaSquirrel.login-setup"

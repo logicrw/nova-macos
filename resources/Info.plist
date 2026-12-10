@@ -137,6 +137,8 @@
 	<false/>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>安装完成后，选择「重启系统」时由 Nova 请求系统弹出重新启动确认框。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>TICapsLockLanguageSwitchCapable</key>

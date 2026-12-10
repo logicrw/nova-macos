@@ -5,6 +5,7 @@
 //  Created by Leo Liu on 5/10/24.
 //
 
+import AppKit
 import Foundation
 import InputMethodKit
 
@@ -93,6 +94,8 @@ final class SquirrelInstaller {
       }
     }
     log("finish-install start, listed=\(isListed())")
+    // 双击安装包（Installer.app）装的才问要不要重启；命令行 sudo installer 装的不弹窗。
+    let fromInstallerApp = Self.installerRunning(paths: [Self.installerAppPath])
     Thread.sleep(forTimeInterval: 5)
     attempt(select: true)
     var waited = 0
@@ -106,6 +109,66 @@ final class SquirrelInstaller {
     // 只在 Nova 又掉了时才重新选中，免得用户已经切到别的输入法又被切回来。
     attempt(select: !listed)
     log("finish-install done, listed=\(isListed())")
+    guard fromInstallerApp else { return }
+    // 安装器结束页只有「关闭」（distribution.xml 的 onConclusion="None"），关掉以后在这里问要不要重启。
+    // macOS 重新登录后才认新装的输入法；选「稍后重启」也没关系，下次登录时 LaunchAgent 照常启用 Nova、打开引导。
+    var extra = 0
+    while Self.installerRunning(paths: [Self.installerAppPath]) && extra < 3600 {
+      Thread.sleep(forTimeInterval: 1)
+      extra += 1
+    }
+    if Self.installerRunning(paths: [Self.installerAppPath]) {
+      log("installer still open after \(waited + extra)s, skip restart prompt")
+      return
+    }
+    // 这个进程是安装器（root）经 launchctl asuser 拉起的，不一定连得上用户的图形界面；
+    // 交给 LaunchServices 在用户会话里另开一个 Nova 进程弹窗（--ask-restart），和 postinstall 打开 Nova 的方式一样。
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    task.arguments = ["-n", Bundle.main.bundleURL.path, "--args", "--ask-restart"]
+    let launched = (try? task.run()) != nil
+    if launched { task.waitUntilExit() }
+    log("restart prompt launched=\(launched) status=\(launched ? task.terminationStatus : -1)")
+  }
+
+  // 问用户现在重启还是稍后。选「重启系统」时让 loginwindow 弹出 macOS 自带的重新启动确认框
+  // （kAEShowRestartDialog），没保存的文档由系统提示保存；请求失败就告诉用户从苹果菜单重启。
+  static func askRestart(log: (String) -> Void) {
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = "Nova 星语已安装完成"
+    alert.informativeText = "重启电脑后，就能在输入法列表里找到并使用 Nova。"
+    alert.addButton(withTitle: "重启系统")
+    alert.addButton(withTitle: "稍后重启")
+    alert.window.level = .floating
+    guard alert.runModal() == .alertFirstButtonReturn else {
+      log("restart prompt: later")
+      return
+    }
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    task.arguments = ["-e", "tell application \"loginwindow\" to «event aevtrrst»"]
+    task.standardOutput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+    var ok = (try? task.run()) != nil
+    if ok {
+      // loginwindow 一般马上回；等不到回复就当已经弹出确认框，不卡住。
+      let deadline = Date().addingTimeInterval(10)
+      while task.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.2) }
+      if !task.isRunning { ok = task.terminationStatus == 0 }
+    }
+    log("restart prompt: restart requested, ok=\(ok)")
+    if !ok {
+      let fallback = NSAlert()
+      fallback.messageText = "没能自动重启"
+      fallback.informativeText = "请点屏幕左上角的苹果菜单，选择「重新启动…」。"
+      fallback.addButton(withTitle: "好")
+      fallback.window.level = .floating
+      NSApp.activate(ignoringOtherApps: true)
+      fallback.runModal()
+    }
   }
 
   // 用户的已启用输入法设置里有没有 Nova。第三方输入法记在 com.apple.inputsources 的
@@ -158,10 +221,12 @@ final class SquirrelInstaller {
     NovaGuideLauncher.afterLoginSetup(log: log)
   }
 
+  static let installerAppPath = "^/System/Library/CoreServices/Installer.app/Contents/MacOS/Installer"
+
   // Installer.app 或命令行 installer 还在跑。
-  static func installerRunning() -> Bool {
+  static func installerRunning(paths: [String] = [installerAppPath, "^/usr/sbin/installer"]) -> Bool {
     // 按完整路径匹配：只认 -x 名字会误中别的 App 自带的同名进程（比如 Sparkle 的 Installer.xpc），一直等到超时。
-    for path in ["^/System/Library/CoreServices/Installer.app/Contents/MacOS/Installer", "^/usr/sbin/installer"] {
+    for path in paths {
       let task = Process()
       task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
       task.arguments = ["-f", path]
