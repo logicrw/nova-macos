@@ -428,7 +428,8 @@ local function sp_initial_code(layout, ch)
     if ch:match("[aeo]") then return T.sp_first[layout][ch] end
 end
 
-local function sp_slide(text, layout, after_abbr)
+-- closed：这段后面紧跟着用户打的分隔符 '：末尾单独一个键也当声母，不当没打完的音节。
+local function sp_slide(text, layout, after_abbr, closed)
     local sp, first, out = T.sp[layout], T.sp_first[layout], {}
     local i = 1
     while i <= #text do
@@ -440,7 +441,7 @@ local function sp_slide(text, layout, after_abbr)
         if syllable then
             out[#out + 1] = { raw = pair, code = T.code[syllable], kind = "s", syl = syllable }
             i = i + 2
-        elseif i == #text and not prev_j and first[ch] then
+        elseif i == #text and not prev_j and not closed and first[ch] then
             out[#out + 1] = { raw = ch, code = first[ch], kind = "p" }
             i = i + 1
         elseif ini then
@@ -624,8 +625,12 @@ local function tokenize(raw, prev, after_abbr, layout, fuzzy, partial, at_start,
         if run then
             -- 后面紧跟大写（辅助码）时不当简拼：辅助码只跟在完整音节后面。
             local aux_next = raw:sub(pos + #run, pos + #run):match("%u")
+            -- 用户自己打的分隔符 '：紧挨着它的单独一个键当声母（h'd 是 h + d，不是 hd 这个音节）。
+            local delim_before = pos > 1 and raw:sub(pos - 1, pos - 1) == "'"
+            local delim_after = raw:sub(pos + #run, pos + #run) == "'"
             local units = sp and (slide and not aux_next
-                    and sp_pure(run, layout, sp_slide(run, layout, after_abbr and pos == 1), lookup)
+                    and sp_pure(run, layout, sp_slide(run, layout, (after_abbr and pos == 1) or delim_before, delim_after),
+                        lookup)
                     or sp_segment(run, layout, abbrev and not aux_next))
                 or segment(run, prev, after_abbr, fuzzy, partial, at_start and pos == 1)
             for _, unit in ipairs(units) do out[#out + 1] = unit end

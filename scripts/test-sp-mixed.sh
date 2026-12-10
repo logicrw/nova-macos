@@ -2,6 +2,7 @@
 # 双拼简拼混输（keymap 插件 sp_mixed: true + lua/nova_quanpin.lua 的滑动切分与纯简拼）实机回放：
 #   1. 小鹤双拼下用户规则的例子：切分（引擎里的编码）与首选；
 #   2. 插件不开时这些输入和没装插件一样（avwm、wm 照旧是打错键）；
+#      插件开时用户打的分隔符 ' 旁边的单键当声母（h'd 是 h + d，hd 仍是一个音节）；
 #   3. 完整双拼零打扰：scripts/bench/keylat-rows.tsv 前 N 句（自然码、小鹤）逐键对拍，插件开 / 关的 preedit、候选、词块树完全一样。
 # 不碰 ~/Library/NovaSquirrel，独立临时目录，退出即清理。用法：bash scripts/test-sp-mixed.sh [对拍句数，默认 80]
 set -euo pipefail
@@ -89,6 +90,10 @@ int main(int argc, char** argv) {
   check("full_shuangpin", km, "wodepgyz", "wodepgyb", "我的朋友");
   check("off_full_shuangpin", "", "wodepgyz", "wodepgyb", "我的朋友");
   check("aux_after_syllable", km, "wmJ", "wmJ", "");
+  // 用户自己打的分隔符 '：紧挨着它的单独一个键当声母。小鹤 hd 是 hai（自然码 hl），h'd 是 h + d；分隔符只在打的地方切。
+  check("apostrophe_split", km, "h'd", "hVdV", "");
+  check("apostrophe_kept_pair", km, "hd", "hl", "");
+  check("apostrophe_after_syllable", km, "qk'w'm", "qywVmV", "请我们");
   // 不开插件：和没装一样，不切简拼。
   check("off_wm", "", "wm", "wm", "");
   check("off_avwm", "", "avwm", "avzm", "");
