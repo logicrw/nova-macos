@@ -8,7 +8,9 @@
 #      和市场增强钩子（双拼简拼、最后一个词常显备选等）一起装也一样；
 #   4. 完整双拼零打扰：scripts/bench/keylat-rows.tsv 前 N 句（自然码、小鹤）逐键对拍，凡是已打的键能两两对齐成完整双拼
 #      （偶数个键）时，插件开 / 关的 preedit、候选、词块树（含标记、稳定计数）逐字节一样；
-#   5. 奇数个键（末键当简拼猜字）：最后一个词之前的字和上一步一样，只有最后一个词和猜的字会变。
+#   5. 奇数个键（末键当简拼猜字）：最后一个词之前的字和上一步一样，只有最后一个词和猜的字会变；
+#   6. 混输 + 全部市场增强钩子：上面的例子和辅助码输入（gvAX、gvdhMD、gv`ax、wmJ）的输入串、首选整句与不装钩子时一样；
+#      同样 N 句逐键回放，每一键的 preedit、首选、词块（起止和字）与不装钩子时一样，钩子不报错、不被停用。
 # 不碰 ~/Library/NovaSquirrel，独立临时目录，退出即清理。用法：bash scripts/test-sp-mixed.sh [对拍句数，默认 80]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -145,6 +147,22 @@ int main(int argc, char** argv) {
   digit_pick("tail_digit_pick", "");
   // 和市场增强钩子一起装（双拼简拼、最后一个词常显备选等）：末尾单键简拼照样出字、能选。
   if (*hooks) digit_pick("tail_digit_pick_with_market_hooks", hooks);
+  // 混输 + 市场增强钩子：输入串和首选整句（含辅助码筛字）与不装钩子时一样。
+  if (*hooks) {
+    for (const char* typed : {"gvAX", "gvdhMD", "gv`ax", "wmJ", "tadcl", "nimfhcm", "zzb", "avwm", "qkwm", "tjtcyx",
+                              "pybma", "wodepgyz", "h'd", "qk'w'm"}) {
+      reset("flypy", km); type(typed);
+      std::string in0 = input_now(), s0 = sentence();
+      reset("flypy", km);
+      api->set_property(sid, "nova_hooks", hooks);
+      api->set_property(sid, "nova_plugins_gen", std::to_string(++gen).c_str());
+      type(typed);
+      std::string in1 = input_now(), s1 = sentence();
+      api->set_property(sid, "nova_hooks", "");
+      report(in0 == in1 && s0 == s1, "market_hooks_parity",
+             std::string(typed) + " -> " + in1 + " " + s1 + " (without hooks " + in0 + " " + s0 + ")");
+    }
+  }
   check("off_full_shuangpin", "", "wodepgyz", "wodepgyb", "我的朋友");
   check("aux_after_syllable", km, "wmJ", "wmJ", "");
   // 用户自己打的分隔符 '：紧挨着它的单独一个键当声母。小鹤 hd 是 hai（自然码 hl），h'd 是 h + d；分隔符只在打的地方切。
@@ -196,9 +214,11 @@ fail=0
 for layout in zrm flypy; do
   if [ "$layout" = zrm ]; then rows="$ROOT/scripts/bench/keylat-rows.tsv"; props="nova_layout=zrm"; opts="zrm"
   else rows="$T/flypy.tsv"; props="nova_layout=flypy;nova_layout_dir=$SS/plugins/flypy/"; opts=""; fi
-  for mode in off on; do
+  modes="off on"; [ -n "$HOOKS" ] && modes="off on hooks"
+  for mode in $modes; do
     mkdir -p "$T/u-$layout-$mode"
-    p="$props"; [ $mode = on ] && p="$p;nova_keymap_dirs=$T/keymap"
+    p="$props"; [ $mode != off ] && p="$p;nova_keymap_dirs=$T/keymap"
+    [ $mode = hooks ] && p="$p;nova_hooks=$HOOKS;nova_plugins_gen=2"
     (cd "$APP/Contents/MacOS" && KEYLAT_OPTIONS="$opts" KEYLAT_PROPS="$p" "$T/keylat" "$T/shared" "$T/u-$layout-$mode" \
       "$rows" "$N" 0 clear "$T/o-$layout-$mode.tsv" "$T/c-$layout-$mode.tsv" 2>"$T/e-$layout-$mode.log") \
       || { cat "$T/e-$layout-$mode.log"; exit 1; }
@@ -247,5 +267,43 @@ for m in moved[:3]:
     print("  ", m)
 sys.exit(0 if ok else 1)
 PYCMP
+  [ -n "$HOOKS" ] || continue
+  python3 - "$T/c-$layout-on.tsv" "$T/c-$layout-hooks.tsv" "$T/e-$layout-hooks.log" "$layout" <<'PYHOOKS' || fail=1
+import sys
+on_path, hooks_path, err_path, layout = sys.argv[1:]
+def load(path):
+    d, cur = {}, None
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n"); f = line.split("\t")
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            cur = (f[0], int(f[1])); d[cur] = line
+        elif cur:
+            d[cur] += "\n" + line
+    return d
+# 每一键看到的：preedit、首选，和词块（起止、字）；钩子挂的备选不算。
+def seen(rec):
+    head, _, tree = rec.partition("|")
+    f = head.split("\t")
+    blocks = []
+    for line in tree.split("\n"):
+        g = line.split("\t")
+        if len(g) >= 5 and g[1].isdigit():
+            blocks.append((g[1], g[2], g[4].split("\x1f")[0]))
+    return (f[2] if len(f) > 2 else "", f[3] if len(f) > 3 else "", tuple(blocks))
+on, hooks = load(on_path), load(hooks_path)
+bad = [k for k in on if seen(on[k]) != seen(hooks.get(k, ""))]
+errors = [l.strip() for l in open(err_path, encoding="utf-8", errors="replace") if "nova_hooks" in l]
+# 钩子确实装上了：总有一些键多挂了备选（不然这项比较什么都没测）。
+loaded = sum(1 for k in on if on[k] != hooks.get(k, ""))
+ok = not bad and not errors and len(on) > 100 and loaded > 0
+print(("PASS" if ok else "FAIL")
+      + f" [market_hooks_keys_{layout}]: {len(on) - len(bad)}/{len(on)} keystrokes show the same preedit, first sentence and blocks "
+        f"with all market hooks loaded ({loaded} keystrokes got extra alternates); hook errors: {len(errors)}")
+for k in bad[:3]:
+    print("  on:   ", seen(on[k])); print("  hooks:", seen(hooks.get(k, "")))
+for e in errors[:3]:
+    print("  ", e[:200])
+sys.exit(0 if ok else 1)
+PYHOOKS
 done
 [ $fail = 0 ] && echo "ALL sp-mixed checks PASSED" || { echo "sp-mixed FAILED"; exit 1; }
