@@ -5,7 +5,7 @@
 #   2. 整句连打稳定：「把」+ gvdhannqfhzlvemeyige -> 「归档按钮放在这么一个」；
 #   3. 右文到位正常纠偏：「把」+ gvdhrkkj -> 「鬼当人看」；
 #   4. 句末真词对真词正常重选：「这个方案」+ tlvh -> 「太长」（不被误拦）；
-#   5. 全开 nova-plugins 市场增强钩子（sp-jianpin/sp-tail-initial/sp-typo-*/abbrev-memory/last-word-alts/idle-reveal）
+#   5. 全开 nova-plugins 市场增强钩子（sp-jianpin/sp-typo-*/abbrev-memory/last-word-alts/idle-reveal）
 #      vs 全关对拍：完整双拼整句首选与辅助码筛字（gvAX、gvdhMD、gv`ax）必须 100% 逐字节一致。
 # 不碰 ~/Library/NovaSquirrel 或系统输入法，使用独立临时目录并在退出时清理。
 set -euo pipefail
@@ -232,18 +232,6 @@ int main(int argc, char** argv) {
     expect_eq("hooks_aux_gvdhMD_parity", r.type_and_get_cand0("gvdhMD"), aux_gvdhMD_base);
     r.setup("zrm", hooks_prop);
     expect_eq("hooks_aux_grave_parity", r.type_and_get_cand0("gv`ax"), aux_grave_base);
-
-    // 6. sp-tail-initial real librime functional check: single letter 'l' -> '了' (nova_tree == "\n").
-    std::string sp_tail_only;
-    size_t pos = hooks_prop.find("sp-tail-initial/");
-    if (pos != std::string::npos) {
-      size_t ls = hooks_prop.rfind('\n', pos);
-      size_t start = (ls == std::string::npos) ? 0 : ls + 1;
-      size_t end = hooks_prop.find('\n', pos);
-      sp_tail_only = hooks_prop.substr(start, end == std::string::npos ? std::string::npos : end - start) + "\n";
-      r.setup("zrm", sp_tail_only);
-      expect_eq("sp_tail_initial_single_l", r.type_and_get_cand0("l"), "了");
-    }
   }
 
   // 7. Real SimpleCandidate in-place mutation + same-text replacement spoofing blocked + nova.now_ms() steady_clock.
@@ -474,7 +462,7 @@ clang++ -std=c++17 -O2 "$TMP/test.cc" \
 
 HOOKS=""
 if [ -d "$PLUGINS_REPO" ]; then
-  for id in idle-reveal abbrev-memory sp-jianpin sp-typo-adjacent sp-typo-swap sp-tail-initial last-word-alts; do
+  for id in idle-reveal abbrev-memory sp-jianpin sp-typo-adjacent sp-typo-swap last-word-alts; do
     if [ -f "$PLUGINS_REPO/$id/hook.lua" ]; then
       HOOKS+="$PLUGINS_REPO/$id/"$'\n'
     fi

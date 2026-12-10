@@ -439,14 +439,15 @@ end
 -- 双拼简拼混输（nova_sp_mixed）：
 -- 滑动切分：从左往右，两个键是合法音节就取这个音节，否则这一个键当声母（声母键 + V，和全拼的简拼一样；
 -- a/e/o 这类零声母键按这个键最常见音节的首字母）。整串按两两对齐本来就全是合法音节时，结果和对齐切分一样，
--- 只有对不齐的输入才会出现简拼。末尾单独一个键：前一个单元是简拼时也当简拼，否则照旧是没打完的音节。
+-- 只有对不齐的输入才会出现简拼。末尾单独一个键也当简拼（tadkl 出「他到了」，按数字键选字），
+-- 只有整段就这一个键时照旧是没打完的音节（单打一个键归「双拼单键出字」管）。
 local function sp_initial_code(layout, ch)
     local ini = T.sp_initial[layout][ch]
     if ini then return ini end
     if ch:match("[aeo]") then return T.sp_first[layout][ch] end
 end
 
--- closed：这段后面紧跟着用户打的分隔符 '：末尾单独一个键也当声母，不当没打完的音节。
+-- closed：这段后面紧跟着用户打的分隔符 '：整段只有一个键时也当声母，不当没打完的音节。
 local function sp_slide(text, layout, after_abbr, closed)
     local sp, first, out = T.sp[layout], T.sp_first[layout], {}
     local i = 1
@@ -459,7 +460,7 @@ local function sp_slide(text, layout, after_abbr, closed)
         if syllable then
             out[#out + 1] = { raw = pair, code = T.code[syllable], kind = "s", syl = syllable }
             i = i + 2
-        elseif i == #text and not prev_j and not closed and first[ch] then
+        elseif i == #text and #out == 0 and not prev_j and not closed and first[ch] then
             out[#out + 1] = { raw = ch, code = first[ch], kind = "p" }
             i = i + 1
         elseif ini then
@@ -890,6 +891,16 @@ local function publish(env, ctx)
     ctx:set_property("nova_qp_map", table.concat(map, ","))
     local raw_cursor, focused, cursor = raw_cursor_of(ctx, units, #(env.code or ctx.input))
     ctx:set_property("nova_qp_caret", focused and (raw_cursor .. ":" .. cursor) or "")
+    -- 末尾单键简拼（双拼简拼混输）：最后一个单元是单独一个声母键、紧跟在完整音节后面（tadk + l）。
+    -- 这个键是什么只在这里定一次：nova_sentences 按这个标记处理（前面的词原样保留，最后一个词和猜的字
+    -- 一起重新解码），不再看输入长什么样自己猜。值是当时的整串编码，输入对不上就不作数。
+    local tail = ""
+    local last, before = units[#units], units[#units - 1]
+    if env.layout ~= "quanpin" and last and before and last.kind == "j" and #last.raw == 1
+        and before.kind == "s" and sp_mixed(ctx) then
+        tail = env.code or ctx.input
+    end
+    if (ctx:get_property("nova_qp_tail") or "") ~= tail then ctx:set_property("nova_qp_tail", tail) end
     -- 模糊音和未完成音节的补全备选只有全拼有。
     if env.layout ~= "quanpin" then
         ctx:set_property("nova_qp_pend", "")
@@ -945,6 +956,7 @@ local function reset(env, ctx)
     if (ctx:get_property("nova_qp_alt") or "") ~= "" then ctx:set_property("nova_qp_alt", "") end
     if (ctx:get_property("nova_qp_pend") or "") ~= "" then ctx:set_property("nova_qp_pend", "") end
     if (ctx:get_property("nova_qp_fuzzy") or "") ~= "" then ctx:set_property("nova_qp_fuzzy", "") end
+    if (ctx:get_property("nova_qp_tail") or "") ~= "" then ctx:set_property("nova_qp_tail", "") end
 end
 
 -- 整段原样交给符号插件的编码：启用的符号插件（type: punct）里选了 o 引导的分类，o 加分类名（orq、ofh）。
@@ -975,6 +987,9 @@ local function apply(env, ctx, units, raw_cursor)
     local q = 0
     while q < #old - p and q < #new - p and old:byte(#old - q) == new:byte(#new - q) do q = q + 1 end
     local inserted = new:sub(p + 1, #new - q)
+    -- 只改了末尾单键简拼那个单元（tadklV + e → tadkle）：和不装插件时在末尾接着打一样，
+    -- 前面用户调过的边界、并过的块照样有效（见 nova_tree_keys.replace_input 的 tail_only）。
+    local tail_only = ctx:get_property("nova_qp_tail") == old and p >= #old - 2
     env.units, env.code = units, new
     set_raw_cursor(ctx, units, raw_cursor or 0, raw_cursor ~= nil)
     -- 先同步发布输入相关的属性，再改 ctx.input。push_input/pop_input 内部就会触发候选过滤器，
@@ -987,7 +1002,7 @@ local function apply(env, ctx, units, raw_cursor)
     elseif old:sub(1, #new) == new and #old > #new then
         ctx:pop_input(#old - #new)
     elseif old ~= new then
-        tree_keys.replace_input(ctx, p, #old - p - q, inserted, inserted:match("^%u$") ~= nil)
+        tree_keys.replace_input(ctx, p, #old - p - q, inserted, inserted:match("^%u$") ~= nil, tail_only)
     end
     if old == new then ctx:refresh_non_confirmed_composition() end
 end

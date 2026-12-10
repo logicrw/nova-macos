@@ -1258,6 +1258,23 @@ class NovaLmFilter : public rime::Filter {
     }
     auto t1 = std::chrono::steady_clock::now();
     string tree = ctx->get_property("nova_tree");
+    // 双拼简拼混输的末尾单键简拼：nova_qp_tail 是 nova_quanpin 标的当时整串编码（这一键当简拼猜了一个字）。
+    // 猜的字只给这一步看：进入这一步前存下给下一键用的记忆（词块稳定计数、音节数、人名合并标记、首选整句），
+    // 离开这一步时放回去，下一键看到的和不装插件时没打完的音节一样（Lua 那边是 nova_tree_base）。
+    {
+      const string in_now = ctx->input();
+      if (!tail_input_.empty() && in_now != tail_input_) {
+        last_ages_ = tail_saved_.ages;
+        last_syllables_ = tail_saved_.syllables;
+        last_marks_ = tail_saved_.marks;
+        prev_top_ = tail_saved_.top;
+        tail_input_.clear();
+      }
+      if (ctx->get_property("nova_qp_tail") == in_now && tail_input_ != in_now) {
+        tail_saved_ = {last_ages_, last_syllables_, last_marks_, prev_top_};
+        tail_input_ = in_now;
+      }
+    }
     // nova_redecode is `from:to:input`, valid while the input is the one it was written for.
     string redecode = ctx->get_property("nova_redecode");
     size_t colon = redecode.find(':');
@@ -2560,6 +2577,8 @@ class NovaLmFilter : public rime::Filter {
   }
 
   void reset_transient_state() {
+    tail_input_.clear();
+    tail_saved_ = KeyMemory();
     shown_top_.clear();
     shown_orange_.clear();
     shown_picked_.clear();
@@ -5056,6 +5075,15 @@ class NovaLmFilter : public rime::Filter {
   // Blocks of the last key (`from:to:text`) and how many syllables each has kept its text.
   std::unordered_map<string, int> last_ages_;
   size_t last_syllables_ = 0;
+  // 末尾单键简拼那一步之前给下一键用的记忆，和那一步的输入（见 Apply 里 nova_qp_tail 一段）。
+  struct KeyMemory {
+    std::unordered_map<string, int> ages;
+    size_t syllables = 0;
+    std::unordered_map<string, char> marks;
+    u32string top;
+  };
+  KeyMemory tail_saved_;
+  string tail_input_;
   rime::connection commit_;
   u32string history_;
   // 标点暂存的前文（属性 nova_pending_prefix，原样和规整后各一份）；上屏时随整段一起进 history_。

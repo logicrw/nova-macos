@@ -48,6 +48,8 @@ local function clear(ctx)
     ctx:set_property("nova_focus_next", "")
     ctx:set_property("nova_tree", "")
     ctx:set_property("nova_tree_input", "")
+    ctx:set_property("nova_tree_base", "")
+    ctx:set_property("nova_tree_base_for", "")
     ctx:set_property("nova_cursor", "")
     ctx:set_property("nova_qp_caret", "")
     ctx:set_property("nova_alt_page", "")
@@ -122,7 +124,7 @@ local function shift_range(from, to, at, removed, inserted, aux)
     return nil
 end
 
-local function shift_properties(ctx, at, removed, inserted, aux)
+local function shift_properties(ctx, at, removed, inserted, aux, tail_only)
     local delta = inserted - removed
     local pins = {}
     for from, to, rest in (ctx:get_property("nova_pins") or ""):gmatch("(%d+):(%d+):([^\n]*)\n") do
@@ -132,19 +134,27 @@ local function shift_properties(ctx, at, removed, inserted, aux)
     ctx:set_property("nova_pins", table.concat(pins))
     local open_end = tonumber(ctx:get_property("nova_pins_end") or "")
     if open_end then ctx:set_property("nova_pins_end", tostring(open_end > at and math.max(at, open_end + delta) or open_end)) end
-    local lines = {}
-    for line in (ctx:get_property("nova_tree") or ""):gmatch("[^\n]+") do
-        local flags, from, to, rest = line:match("^([^\t]*)\t(%d+)\t(%d+)\t(.*)$")
-        if flags then
-            local a, b = shift_range(tonumber(from), tonumber(to), at, removed, inserted, aux)
-            if a then lines[#lines + 1] = string.format("%s\t%d\t%d\t%s", flags, a, b, rest) end
+    -- nova_tree_base 是末尾单键简拼猜字之前的树（见 nova_sentences.build_tree），和树一样平移。
+    for _, name in ipairs({ "nova_tree", "nova_tree_base" }) do
+        local lines = {}
+        for line in (ctx:get_property(name) or ""):gmatch("[^\n]+") do
+            local flags, from, to, rest = line:match("^([^\t]*)\t(%d+)\t(%d+)\t(.*)$")
+            if flags then
+                local a, b = shift_range(tonumber(from), tonumber(to), at, removed, inserted, aux)
+                if a then lines[#lines + 1] = string.format("%s\t%d\t%d\t%s", flags, a, b, rest) end
+            end
+        end
+        if name == "nova_tree" or (ctx:get_property(name) or "") ~= "" then
+            ctx:set_property(name, table.concat(lines, "\n"))
         end
     end
-    ctx:set_property("nova_tree", table.concat(lines, "\n"))
     ctx:set_property("nova_tree_input", "")
     -- 中间的字母改了，伸缩时定的边界不再作数，并出来的块也不再作数。
-    ctx:set_property("nova_resized", "")
-    ctx:set_property("nova_merged", "")
+    -- 只改了末尾单键简拼那个键（tail_only）时不算：和在末尾接着打字一样，前面的都不动。
+    if not tail_only then
+        ctx:set_property("nova_resized", "")
+        ctx:set_property("nova_merged", "")
+    end
     -- 换词记录和 [ 留下的部分跟固定段一样：在改动前后的平移，和改动重叠的作废（在末尾补辅助码也算改了这段）。
     for _, name in ipairs({ "nova_replaced", "nova_shrunk" }) do
         local list = {}
@@ -182,9 +192,9 @@ local function delete_at_cursor(ctx, before)
 end
 
 -- 全拼（nova_quanpin）用：输入在 at 处的 removed 个字母换成 text，固定段和树照上面平移。光标由调用方设。
-local function replace_input(ctx, at, removed, text, aux)
+local function replace_input(ctx, at, removed, text, aux, tail_only)
     local input = ctx.input
-    shift_properties(ctx, at, removed, #text, aux)
+    shift_properties(ctx, at, removed, #text, aux, tail_only)
     ctx.input = input:sub(1, at) .. text .. input:sub(at + removed + 1)
 end
 

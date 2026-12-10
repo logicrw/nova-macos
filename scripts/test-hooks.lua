@@ -696,25 +696,6 @@ do
     hooks.filter.func(stream({ orig_cand }), env)
     check(#mut_out == 1 and mut_out[1].text == "你好" and orig_cand.text == "你好", "candidate proxy blocks in-place text mutation (ret & nil)")
 
-    -- 8e. Real sp-tail-initial single-letter completion works even when nova_sentences sets nova_tree = "\n"
-    local sp_tail_dir = "../nova-plugins/plugins/sp-tail-initial/"
-    local sf_check = io.open(sp_tail_dir .. "hook.lua", "rb")
-    if sf_check then
-        sf_check:close()
-        ctx.input = "l"
-        ctx.get_option = function(_, k) return k == "zrm" end
-        ctx:set_property("nova_layout", "zrm")
-        ctx:set_property("nova_qp_raw", "l")
-        ctx:set_property("nova_cursor", "")
-        ctx:set_property("nova_tree", "\n")
-        ctx:set_property("nova_hooks", sp_tail_dir)
-        ctx:set_property("nova_plugins_gen", "24")
-        local tail_out = {}
-        yield = function(c) tail_out[#tail_out + 1] = c end
-        hooks.filter.func(stream({ Candidate("abc", 0, 1, "l") }), env)
-        check(#tail_out >= 1 and tail_out[1].text == "了", "sp-tail-initial completes single letter 'l' -> '了' with nova_tree='\\n'")
-    end
-
     -- 8f. Block-list hook_point filtering & api_version > 2 rejection
     local p_hp = tmp_root .. "/plugin_hp_block/"
     local p_av = tmp_root .. "/plugin_av_future/"

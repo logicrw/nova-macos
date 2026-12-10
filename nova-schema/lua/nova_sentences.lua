@@ -1751,7 +1751,19 @@ local function build_tree(env, tokens, seg, cand, stop, partial)
     local context = env.engine.context
     local offsets = token_offsets(tokens)
     local same_input = context:get_property("nova_tree_input") == context.input
-    local previous = previous_blocks(context:get_property("nova_tree") or "")
+    local previous_text = context:get_property("nova_tree") or ""
+    -- 末尾单键简拼（双拼简拼混输，nova_qp_tail 由 nova_quanpin 标，是当时的整串编码）：猜的字只给这一步看。
+    -- 离开这一步后接着用猜字之前的树（nova_tree_base），和不装插件时没打完的音节一样，
+    -- 下一键看到的上一棵树、词块稳定的计数（合并人名用）都和平时相同。
+    local base_for = context:get_property("nova_tree_base_for") or ""
+    if base_for ~= "" and context.input ~= base_for then
+        if context.input:sub(1, #base_for - 2) == base_for:sub(1, #base_for - 2) then
+            previous_text = context:get_property("nova_tree_base") or ""
+        end
+        context:set_property("nova_tree_base", "")
+        context:set_property("nova_tree_base_for", "")
+    end
+    local previous = previous_blocks(previous_text)
     -- nova_open_from：`起点:输入`，nova_tree_keys 选词时写，输入变了就失效。
     local open_from, open_input = (context:get_property("nova_open_from") or ""):match("^(%d+):(.*)$")
     open_from = open_input == context.input and tonumber(open_from) or nil
@@ -1759,8 +1771,25 @@ local function build_tree(env, tokens, seg, cand, stop, partial)
     -- 焦点移上去文字就变回解码器的写法，移开又变回去。
     if open_from then context:set_property("nova_open_from", "") end
     local input = context.input:sub(seg._start + 1, seg._end)
+    -- 末尾单键简拼：这个键当简拼猜一个字（tadk + l → tadklV「他到了」）。
+    -- 停在它前面的那个词和猜的字一起重新解码（他倒 + l → 他到了），更前面的词原样保留（和没打完的音节一样），
+    -- 不然每按一个单键，句首的词也会跟着猜的字变（查处 → 查出去），再按一个键又变回来。
+    -- 这一步和没打完的音节一样不算稳定。
+    local tail_guess = not same_input and context:get_property("nova_qp_tail") == context.input
+    local keep = previous
+    if tail_guess then
+        if base_for ~= context.input then
+            context:set_property("nova_tree_base", previous_text)
+            context:set_property("nova_tree_base_for", context.input)
+        end
+        local tail_from = #context.input - 2
+        keep = {}
+        for _, block in ipairs(previous) do
+            if (tonumber(block.to) or tail_from) < tail_from then keep[#keep + 1] = block end
+        end
+    end
     local dict_hit = dicts.matches_tokens(tokens, MAX_WORD_SYLLABLES)
-    local frozen = dict_hit and "" or frozen_lines(previous, same_input or stop ~= seg._end, open_from,
+    local frozen = dict_hit and "" or frozen_lines(keep, same_input or stop ~= seg._end or tail_guess, open_from,
                                                    context:get_property("nova_bounds_used"), input)
     local pins = parse_pins(env, tokens, offsets, input, frozen)
     local default_text = not dict_hit and utf8.len(cand.text) == #tokens and cand.text or nil
@@ -1815,7 +1844,7 @@ local function build_tree(env, tokens, seg, cand, stop, partial)
     end
     local focus, cursor_syllable, whole = focused_index(env, blocks, offsets, tokens, seg)
     -- 没打完的音节不算稳定，只在完成音节时加一。
-    local grew = not same_input and not partial and stop == seg._end
+    local grew = not same_input and not partial and stop == seg._end and not tail_guess
     local tree = serialize(env, blocks, tokens, offsets, focus, block_ages(previous, grew and 1 or 0),
                            cursor_syllable, partial, whole)
     if not (next(pins) or env.tree_debug or top_text(blocks) ~= cand.text) then return tree end

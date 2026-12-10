@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
 EOF
 clang++ -std=c++17 -O2 "$T/t.cc" -I"$ROOT" -L"$FW" -lrime.1 -Wl,-rpath,"$FW" -o "$T/t"
 HOOKS=""
-for id in idle-reveal abbrev-memory sp-jianpin sp-typo-adjacent sp-typo-swap sp-tail-initial last-word-alts game-banter rmb-uppercase; do
+for id in idle-reveal abbrev-memory sp-jianpin sp-typo-adjacent sp-typo-swap last-word-alts game-banter rmb-uppercase; do
   [ -f "$PLUGINS/$id/hook.lua" ] && HOOKS+="$PLUGINS/$id/"$'\n'
 done
 rc=0
