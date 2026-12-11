@@ -85,10 +85,13 @@ local function run_trusted(fn, ...)
     if not res[1] then error(res[2], 0) end
     return table.unpack(res, 2)
 end
+-- 整个进程共用一个 Lua 状态，这几个模块级变量所有会话共用。它们只在插件回调（和加载插件）执行期间
+-- 指向当前会话，回调返回就恢复原值（最外层是 nil），见 call_hook：留着已销毁会话的 engine / context
+-- 再去用，就是读已释放的内存。
 local active_engine = nil
 local active_hook_name = nil  -- 当前正在执行的回调名（nova.commit_text 只允许在 on_key / on_idle 中调用）
 local active_ctx = nil
-local active_translator = nil
+local active_env = nil  -- 当前回调所属组件的 env（每个会话的 processor / translator / filter 各一份）
 local active_lookup_count = 0
 local rng_seeded = false
 
@@ -758,13 +761,23 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     return true
 end
 
-local function ensure_translator(env)
-    if active_translator then return active_translator end
-    if env and env.engine and Component and Component.Translator then
-        local ok, tr = pcall(Component.Translator, env.engine, "", "script_translator@translator")
-        if ok and tr then
-            active_translator = tr
-            return tr
+-- nova.lookup 查主词典用的独立 script_translator。它内部记着建它的那个会话的 engine，查词时要读
+-- engine 的 context，所以不能跨会话共用：以前存在模块级变量里，第一个会话销毁（切走、闲置被回收）后，
+-- 别的会话再查词读到的是已释放的 engine，Windows 上表现为 NovaServer 崩溃。现在存在组件自己的 env 里，
+-- 第一次查词时才建，随 env 一起回收（没有会查词的插件就不建）。
+local function lookup_translator()
+    local env = active_env
+    if not env then return nil end
+    local tr = env.nova_lookup_tr
+    if tr then return tr end
+    if env.engine and Component and Component.Translator then
+        -- 建 translator 不算插件自己的内存。
+        local prev_mem_paused = host_pause_mem_limit and host_pause_mem_limit(true) or false
+        local ok, t = pcall(Component.Translator, env.engine, "", "script_translator@translator")
+        if host_pause_mem_limit then host_pause_mem_limit(prev_mem_paused) end
+        if ok and t then
+            env.nova_lookup_tr = t
+            return t
         end
     end
     return nil
@@ -793,7 +806,7 @@ local function do_lookup(code, limit)
         end
     end
 
-    local tr = active_translator
+    local tr = lookup_translator()
     if tr and Segment and Set then
         local seg = Segment(0, #code)
         seg.tags = Set { "abc" }
@@ -1201,6 +1214,17 @@ local function call_sandboxed(plugin, hook_name, fn, ...)
     return true, r1, r2
 end
 
+-- 调一个插件回调：执行期间 active_* 指向这次回调所属的会话，返回后恢复原值（可嵌套，如 on_key 里上屏
+-- 触发 on_commit）。translator / filter 的候选是惰性取的，协程可能隔了别的会话的按键才被继续，所以在每次
+-- 调回调前指一遍，不在组件入口处指。
+local function call_hook(env, ctx, plugin, hook_name, fn, ...)
+    local prev_engine, prev_ctx, prev_env = active_engine, active_ctx, active_env
+    active_engine, active_ctx, active_env = env and env.engine or nil, ctx, env
+    local ok, r1, r2 = call_sandboxed(plugin, hook_name, fn, ...)
+    active_engine, active_ctx, active_env = prev_engine, prev_ctx, prev_env
+    return ok, r1, r2
+end
+
 local function plugin_id_from_dir(dir)
     local trimmed = dir:gsub("[/\\]+$", "")
     return trimmed:match("([^/\\]+)$") or trimmed
@@ -1236,7 +1260,6 @@ local function load_plugin(raw_dir, ctx, load_order)
         load_order = load_order or 0,
     }
 
-    active_ctx = ctx
     local env = make_sandbox_env(plugin)
     local chunk, load_err = load(code, "@" .. path, "t", env)
     if not chunk then
@@ -1247,7 +1270,8 @@ local function load_plugin(raw_dir, ctx, load_order)
         return nil
     end
 
-    local ok, hooks = call_sandboxed(plugin, "load", chunk)
+    -- hook.lua 的顶层代码可以读设置、存储（要 ctx）；没有所属组件，所以这里查不了主词典。
+    local ok, hooks = call_hook(nil, ctx, plugin, "load", chunk)
     if not ok or type(hooks) ~= "table" then
         if ok and log and log.error then
             log.error(string.format("nova_hooks: '%s' hook.lua must return a table", id))
@@ -1346,12 +1370,9 @@ end
 local processor = {}
 
 function processor.init(env)
-    ensure_translator(env)
     local ctx = env.engine and env.engine.context
     if ctx and ctx.commit_notifier then
         env.commit_conn = ctx.commit_notifier:connect(function(c)
-            active_engine = env.engine
-            active_ctx = c
             M.sync(c)
             if c.set_property then
                 c:set_property("nova_idle_ms", "")
@@ -1363,7 +1384,7 @@ function processor.init(env)
             local c_proxy = make_ctx_proxy(c)
             for _, p in ipairs(plugins) do
                 if not p.disabled and plugin_allows_point(p, "commit") and type(p.hooks.on_commit) == "function" then
-                    call_sandboxed(p, "on_commit", p.hooks.on_commit, text, c_proxy)
+                    call_hook(env, c, p, "on_commit", p.hooks.on_commit, text, c_proxy)
                 end
             end
         end)
@@ -1375,13 +1396,11 @@ function processor.fini(env)
         env.commit_conn:disconnect()
         env.commit_conn = nil
     end
+    env.nova_lookup_tr = nil
 end
 
 function processor.func(key, env)
     local ctx = env.engine.context
-    active_engine = env.engine
-    active_ctx = ctx
-    ensure_translator(env)
     M.sync(ctx)
 
     -- 处理前端停顿计时器触发的 F20 刷新（nova_idle_fired == "1"）。
@@ -1394,7 +1413,7 @@ function processor.func(key, env)
         local c_proxy = make_ctx_proxy(ctx)
         for _, p in ipairs(plugins) do
             if not p.disabled and plugin_allows_point(p, "idle") and type(p.hooks.on_idle) == "function" then
-                call_sandboxed(p, "on_idle", p.hooks.on_idle, c_proxy)
+                call_hook(env, ctx, p, "on_idle", p.hooks.on_idle, c_proxy)
             end
         end
         if ctx.refresh_non_confirmed_composition then
@@ -1414,7 +1433,7 @@ function processor.func(key, env)
     local c_proxy = make_ctx_proxy(ctx)
     for _, p in ipairs(plugins) do
         if not p.disabled and plugin_allows_point(p, "key") and type(p.hooks.on_key) == "function" then
-            local ok, res = call_sandboxed(p, "on_key", p.hooks.on_key, key, c_proxy)
+            local ok, res = call_hook(env, ctx, p, "on_key", p.hooks.on_key, key, c_proxy)
             if ok then
                 if res == true or res == kAccepted then
                     return kAccepted
@@ -1431,20 +1450,20 @@ end
 local translator = {}
 
 function translator.init(env)
-    ensure_translator(env)
+end
+
+function translator.fini(env)
+    env.nova_lookup_tr = nil
 end
 
 function translator.func(input, seg, env)
     local ctx = env.engine.context
-    active_engine = env.engine
-    active_ctx = ctx
-    ensure_translator(env)
     M.sync(ctx)
     if #plugins == 0 then return end
     local c_proxy = make_ctx_proxy(ctx)
     for _, p in ipairs(plugins) do
         if not p.disabled and plugin_allows_point(p, "translate") and type(p.hooks.on_translate) == "function" then
-            local ok, res = call_sandboxed(p, "on_translate", p.hooks.on_translate, input, seg, c_proxy)
+            local ok, res = call_hook(env, ctx, p, "on_translate", p.hooks.on_translate, input, seg, c_proxy)
             if ok and type(res) == "table" then
                 for _, item in ipairs(res) do
                     emit_candidate(item, seg._start, seg._end)
@@ -1458,14 +1477,14 @@ end
 local filter = {}
 
 function filter.init(env)
-    ensure_translator(env)
+end
+
+function filter.fini(env)
+    env.nova_lookup_tr = nil
 end
 
 function filter.func(translation, env)
     local ctx = env.engine.context
-    active_engine = env.engine
-    active_ctx = ctx
-    ensure_translator(env)
     M.sync(ctx)
     local has_filter = false
     for _, p in ipairs(plugins) do
@@ -1508,7 +1527,7 @@ function filter.func(translation, env)
         if not p.disabled and plugin_allows_point(p, "filter") and type(p.hooks.on_filter) == "function" then
             local view = {}
             for i = 1, #cands do view[i] = make_cand_proxy(cands[i]) end
-            local ok, res = call_sandboxed(p, "on_filter", p.hooks.on_filter, view, c_proxy)
+            local ok, res = call_hook(env, ctx, p, "on_filter", p.hooks.on_filter, view, c_proxy)
             if ok and type(res) == "table" then
                 local unwrapped = unwrap_cands(res)
                 if has_tree then
