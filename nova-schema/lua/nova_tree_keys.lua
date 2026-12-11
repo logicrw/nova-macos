@@ -602,8 +602,7 @@ end
 
 -- 换焦点词块（默认 Tab/Shift+Tab，见 nova_hotkeys）：跳到上一个/下一个词块的末尾。没有焦点时从挂着候选列的块
 -- （标记 o）起跳，往右到它右边一块、往左到它左边一块，到头时停在两端；没有候选列时往左到最后一块、往右到第一块。
--- 最后一块再往右回到没有焦点，所以一直按 Tab 是循环：… 最后一块、没有焦点、（候选列右边一块）…；
--- 第一块再往左跳到最后一块，一直按 Shift+Tab 也是循环。
+-- 不循环：最后一块再按 Tab、第一块再按 Shift+Tab 都停在原地。回到句尾用 End（或选词、接着打字）。
 local function jump_block(ctx, blocks, step)
     local cursor, focused = cursor_of(ctx)
     if not focused then
@@ -618,9 +617,7 @@ local function jump_block(ctx, blocks, step)
             local to = blocks[step > 0 and i or #blocks + 1 - i].to
             if (step > 0 and to > cursor) or (step < 0 and to < cursor) then target = to break end
         end
-        if target then set_cursor(ctx, target, true)
-        elseif step > 0 then set_cursor(ctx, #ctx.input, false)
-        elseif blocks[#blocks] then set_cursor(ctx, blocks[#blocks].to, true) end
+        if target then set_cursor(ctx, target, true) end
     end
     ctx:refresh_non_confirmed_composition()
 end
