@@ -564,10 +564,12 @@ private final class NovaHelpPane: NovaSettingsPane {
   override func build() {
     stack.spacing = 16
     // 使用引导：一步步带着打一遍（NovaGuideLauncher.swift）。
-    stack.addArrangedSubview(NovaUI.hstack([
-      NovaUI.button("使用引导…") { _ in NovaGuideLauncher.open() },
-      NovaUI.label("跟着例子亲手打一遍：整句、改错、辅助码、符号。", color: .secondaryLabelColor)
-    ]))
+    if NovaGuideLauncher.enabled {
+      stack.addArrangedSubview(NovaUI.hstack([
+        NovaUI.button("使用引导…") { _ in NovaGuideLauncher.open() },
+        NovaUI.label("跟着例子亲手打一遍：整句、改错、辅助码、符号。", color: .secondaryLabelColor)
+      ]))
+    }
     let nameWidth: CGFloat = 110, gap: CGFloat = 12
     for section in sections {
       let rows = section.1.map { row in
