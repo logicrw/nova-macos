@@ -738,6 +738,11 @@ class TreeLM {
   }
 
   // log p(tok | node and its ancestors). The node must be flushed.
+  // On CPU every score comes from score_dot, so a node scores the same whatever keys came before. The flush's own
+  // logits (q8 activations) differ from it by a few hundredths of a nat, and which of the two served a node used to
+  // depend on whether it was in the last flush: the same sentence at the same key scored differently after a different
+  // previous key (双拼简拼混输 on vs off flipped near-tied whole sentences, 刘振 / 陆振). Same per-key time on CPU.
+  // On GPU score_dot reads a row back per call, so the last flush's logits are still used there.
   float logp(int node, int tok) {
     if (is_hybrid_ || node < 0 || node >= done_ || tok < 0 || tok >= V_) throw std::out_of_range("logp node/token");
     if (lg_cache_n_ > 0 && node >= lg_cache_c0_ && node < lg_cache_c0_ + lg_cache_n_) {
@@ -939,7 +944,7 @@ class TreeLM {
       Node &nd = nodes_[c0 + n - 1];
       nd.h.assign(hx, hx + D_);
       nd.lse = compute_lse(lg);
-      if ((size_t)V_ <= 2000000) {
+      if (is_gpu_ && (size_t)V_ <= 2000000) {  // GPU only, see logp
         lg_cache_c0_ = c0 + n - 1;
         lg_cache_n_ = 1;
         lg_cache_.assign(lg, lg + V_);
@@ -955,7 +960,7 @@ class TreeLM {
         }
         nd.lse = compute_lse(lg + (size_t)r * V_);
       }
-      if ((size_t)n * (size_t)V_ <= 2000000) {
+      if (is_gpu_ && (size_t)n * (size_t)V_ <= 2000000) {  // GPU only, see logp
         lg_cache_c0_ = c0;
         lg_cache_n_ = n;
         lg_cache_.assign(lg, lg + (size_t)n * V_);
