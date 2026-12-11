@@ -121,6 +121,80 @@ int main(int argc, char** argv) {
   std::string focused_text;
   for (auto& b : t3) if (b.flags.find('f') != std::string::npos) focused_text = b.text;
   expect("advance_keeps_model_text", focused_text == "器", dump(t3));
+
+  // 4. 多字块在块尾整块聚焦（whole=true）时：翻页单字列首音节而非尾音节，翻页选中首字后焦点推进到下一块。
+  api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1");
+  for (const char* s = "xmhw"; *s; ++s) key((unsigned char)*s);
+  key(0xff09);  // Tab：整块聚焦 [0,4)
+  {
+    auto tw = tree();
+    expect("whole_block_focused_span",
+           tw.size() == 1 && tw[0].from == 0 && tw[0].to == 4 && tw[0].flags.find('f') != std::string::npos
+           && prop("nova_cursor") == "4",
+           dump(tw) + " cursor=" + prop("nova_cursor"));
+    std::string fa = prop("nova_focus_alts"), ln;
+    std::stringstream ss(fa);
+    int tail_chars = 0, head_chars = 0, dups = 0;
+    bool has_current_first = false;
+    std::vector<std::string> seen;
+    while (std::getline(ss, ln)) {
+      if (ln.empty()) continue;
+      for (auto& p : seen) if (p == ln) ++dups;
+      seen.push_back(ln);
+      int f = 0, t = 0; char txt[64] = {0};
+      if (std::sscanf(ln.c_str(), "%d:%d:%63s", &f, &t, txt) == 3) {
+        if (f > 0) ++tail_chars;
+        else if (t == 2) { ++head_chars; if (std::string(txt) == "鲜") has_current_first = true; }
+      }
+    }
+    expect("whole_block_no_tail_chars", tail_chars == 0, "tail_chars=" + std::to_string(tail_chars));
+    expect("whole_block_has_head_chars", head_chars >= 10, "head_chars=" + std::to_string(head_chars));
+    expect("whole_block_has_current_first", has_current_first, has_current_first ? "has 鲜" : "missing 鲜");
+    expect("whole_block_no_dup_alts", dups == 0, "dups=" + std::to_string(dups));
+    // 翻到第 2 页并实际选中一个首音节单字（0-2）：应拆成 2 块，焦点推进到 [2,4) 块尾且消费 nova_focus_next。
+    key(0xff56);  // Page_Down
+    auto tp2 = tree();
+    int xm_pick = 0;
+    if (!tp2.empty()) {
+      expect("whole_block_page2_marker", tp2[0].flags.find("p2/") != std::string::npos, tp2[0].flags);
+      for (size_t i = 0; i < tp2[0].alts.size(); ++i)
+        if (tp2[0].alts[i].from == 0 && tp2[0].alts[i].to == 2) { xm_pick = (int)i + 1; break; }
+    }
+    expect("whole_block_page2_has_head_pick", xm_pick >= 1, dump(tp2));
+    if (xm_pick >= 1) {
+      key('0' + xm_pick);
+      auto ta = tree();
+      expect("whole_block_pick_head_advances_to_tail",
+             ta.size() == 2 && ta[1].from == 2 && ta[1].to == 4 && ta[1].flags.find('f') != std::string::npos
+             && prop("nova_cursor") == "4" && prop("nova_focus_next").empty(),
+             dump(ta) + " cursor=" + prop("nova_cursor") + " next=" + prop("nova_focus_next"));
+    }
+  }
+  // 5. 3 字整块（wuhjui = 武汉市，[0,6)）在块尾整块聚焦时选首字：重解为 3 块，焦点推进到中间块 [2,4) 而非留在 6。
+  api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1");
+  for (const char* s = "wuhjui"; *s; ++s) key((unsigned char)*s);
+  key(0xff09);
+  {
+    auto t3b = tree();
+    expect("tri_block_focused_whole_span",
+           t3b.size() == 1 && t3b[0].from == 0 && t3b[0].to == 6 && t3b[0].flags.find('f') != std::string::npos
+           && prop("nova_cursor") == "6",
+           dump(t3b) + " cursor=" + prop("nova_cursor"));
+    int p3 = 0;
+    if (!t3b.empty()) {
+      for (size_t i = 0; i < t3b[0].alts.size(); ++i)
+        if (t3b[0].alts[i].from == 0 && t3b[0].alts[i].to == 2) { p3 = (int)i + 1; break; }
+    }
+    expect("tri_block_has_head_pick", p3 >= 1, dump(t3b));
+    if (p3 >= 1) {
+      key('0' + p3);
+      auto t3a = tree();
+      expect("tri_block_pick_head_advances_to_middle",
+             t3a.size() == 3 && t3a[1].from == 2 && t3a[1].to == 4 && t3a[1].flags.find('f') != std::string::npos
+             && prop("nova_cursor") == "4" && prop("nova_focus_next").empty(),
+             dump(t3a) + " cursor=" + prop("nova_cursor"));
+    }
+  }
   api->destroy_session(sid); api->finalize();
   if (failures) { std::printf("FAILED %d\n", failures); return 1; }
   std::printf("ALL focus-advance checks PASSED\n");

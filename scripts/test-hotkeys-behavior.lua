@@ -457,6 +457,25 @@ do
         string.format("column single-char choose: expected pin '2:4:dh:h:档' got '%s'",
             tostring(ctx4:get_property("nova_pins"))))
 
+    -- 块尾整块聚焦（cursor == chosen.to）选块首前缀单字「规」：焦点挪到剩余后半段（起点 2），从左到右接着选。
+    local prefix_tree = "0fa0\t0\t6\tgvdhan\t归档按" .. SEP .. "\t规" .. SEP .. SEP .. "2" .. SEP .. "0"
+    local env4b, ctx4b = make_env({ input = "gvdhan" })
+    ctx4b:set_property("nova_tree", prefix_tree)
+    ctx4b:set_property("nova_cursor", "6")
+    tree_keys.func(make_key(string.byte("1"), { alt = true }), env4b)
+    check(ctx4b:get_property("nova_cursor") == "3" and ctx4b:get_property("nova_focus_next") == "2:gvdhan",
+        string.format("whole-block prefix choose: expected cursor 3 focus_next '2:gvdhan' got cursor='%s' next='%s'",
+            tostring(ctx4b:get_property("nova_cursor")), tostring(ctx4b:get_property("nova_focus_next"))))
+
+    -- 光标在块中间（cursor == 2 < chosen.to）选首字「规」：留在原位，不推进焦点。
+    local env4c, ctx4c = make_env({ input = "gvdhan" })
+    ctx4c:set_property("nova_tree", prefix_tree)
+    ctx4c:set_property("nova_cursor", "2")
+    tree_keys.func(make_key(string.byte("1"), { alt = true }), env4c)
+    check(ctx4c:get_property("nova_cursor") == "2" and (ctx4c:get_property("nova_focus_next") or "") == "",
+        string.format("mid-block prefix choose: expected cursor 2 no focus_next got cursor='%s' next='%s'",
+            tostring(ctx4c:get_property("nova_cursor")), tostring(ctx4c:get_property("nova_focus_next"))))
+
     -- 没有焦点时 PageDown 翻候选列：聚焦挂列的第 2 块，从第 1 页看起，不打开整句列表。
     local env5, ctx5 = make_env({ input = "gvdhannqfhzl" })
     ctx5:set_property("nova_tree", column_tree(nil))
