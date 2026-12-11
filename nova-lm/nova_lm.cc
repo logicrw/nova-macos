@@ -3506,8 +3506,10 @@ class NovaLmFilter : public rime::Filter {
     for (size_t k = 0; k < n_syl; ++k) raw_codes[k] = keys[k].size() >= 2 ? keys[k].substr(0, 2) : keys[k];
     vector<char32_t> pinned(n_syl, U'\0');
     bool all_pinned = true;
+    // Frozen blocks (text before a pick, beside a learned boundary, an unchanged input) keep their text like chosen
+    // ones: the whole-sentence search must not rewrite them, as the per-block path does not.
     for (const auto &blk : blocks) {
-      if (blk.chosen || blk.aux || blk.abbr) {
+      if (blk.chosen || blk.aux || blk.abbr || (blk.frozen && !repick_frozen_)) {
         for (size_t k = blk.a; k < blk.b && k < n_syl; ++k) pinned[k] = top[k];
       } else {
         all_pinned = false;
@@ -3769,7 +3771,7 @@ class NovaLmFilter : public rime::Filter {
     add_c(top);
     for (const auto &s : sentences) add_c(s);
     for (const auto &blk : blocks) {
-      if (blk.chosen || blk.aux || blk.abbr || blk.user || blk.b <= blk.a) continue;
+      if (blk.chosen || blk.aux || blk.abbr || blk.user || (blk.frozen && !repick_frozen_) || blk.b <= blk.a) continue;
       const size_t blen = blk.b - blk.a;
       int b_added = 0;
       for (size_t fk = 5; fk < blk.fields.size() && b_added < 2; ++fk) {
@@ -4730,8 +4732,11 @@ class NovaLmFilter : public rime::Filter {
       // A focused block is repicked like an unfocused one: focusing (Tab, or the automatic move to the next block after
       // choosing one) must not flip its text back to the decoder's (器 -> 其). Its paged alternatives still come from
       // nova_sentences unchanged (see the blk.focus branch below); blocks the user chose stay protected (chosen).
+      // The bpe_v3 winner leaves frozen blocks alone (run_bpe_v3 pins them); the reranker winner may rewrite them, it
+      // runs at idle when the Lua side has frozen every block of an unchanged input.
       if (has_map) {
         if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) &&
+            (!blk.frozen || repick_frozen_ || has_rr_map) &&
             !tail_real_word_guard && !mid_scatter_guard && target.size() == cur.size() && target != cur) {
           top.replace(blk.a, cur.size(), target);
           retext(blk, target);
