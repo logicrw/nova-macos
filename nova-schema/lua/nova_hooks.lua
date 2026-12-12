@@ -697,8 +697,9 @@ local function tree_add_alts(ctx, block_idx, new_alts, opts)
     local max_alts = (opts and tonumber(opts.max_alts)) or 9
     max_alts = math.max(1, math.min(9, math.floor(max_alts)))
     local input_len = #input
-    -- 备选文字与编码不得夹带控制字符（\t \n \31 等），否则会伪造词块树字段或整行。
-    local function clean(v) return (v:gsub("%c", "")) end
+    -- 备选文字与编码不得夹带 ASCII 控制字符（\0..\31 与 \127），否则会伪造词块树字段或整行；
+    -- 不能用依赖 locale 的 %c：在 macOS 等 UTF-8 locale 下 iscntrl 会把 0x80..0x9F 的 UTF-8 续字节一并剥掉。
+    local function clean(v) return (v:gsub("[\0-\31\127]", "")) end
     local function span_ok(v) return v == math.floor(v) and v >= 0 and v <= input_len end
     local added = 0
     for _, item in ipairs(new_alts) do

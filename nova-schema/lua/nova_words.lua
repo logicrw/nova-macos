@@ -23,7 +23,7 @@ end
 
 local function valid(code, text)
     return code:match("^%l+$") and #code % 2 == 0 and #code >= 4 and #code <= MAX_SYLLABLES * 2
-        and not text:find("[%c]") and utf8.len(text) == #code / 2
+        and not text:find("[\0-\31\127]") and utf8.len(text) == #code / 2
 end
 
 -- file.entries 按记的先后，每记一次移到末尾。

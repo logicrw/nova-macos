@@ -27,7 +27,7 @@ end
 
 local function valid_block(code, text)
     return code:match("^%l+$") and #code % 2 == 0 and #code <= MAX_SYLLABLES * 2
-        and not text:find("[%c]") and utf8.len(text) == #code / 2
+        and not text:find("[\0-\31\127]") and utf8.len(text) == #code / 2
 end
 
 local function valid(left, ltext, right, rtext)

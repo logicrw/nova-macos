@@ -933,6 +933,33 @@ do
         hooks.filter.func(stream({ Candidate("sentence", 0, 6, "你号我") }), env)
         check((ctx:get_property("nova_tree") or ""):find("伪", 1, true) == nil, "add_alts refused when tree has " .. fl)
     end
+
+    -- UTF-8 locale 下（macOS C.UTF-8 / en_US.UTF-8 的 iscntrl 含 0x80..0x9F）：
+    -- add_alts 清理 ASCII 控制字符时不得破坏含 0x80..0x9F 续字节的汉字（写/会/回/星鱼）。
+    local prev_ctype = os.setlocale(nil, "ctype")
+    local utf8_loc = os.setlocale("C.UTF-8", "ctype") or os.setlocale("en_US.UTF-8", "ctype")
+    local p_utf8 = tmp_root .. "/user_data/plugins/utf8_clean"
+    mkdir(p_utf8)
+    write_file(p_utf8 .. "/manifest.yaml", "id: utf8_clean\ntype: hook\nname: utf8_clean\nversion: 1.0.0\n")
+    write_file(p_utf8 .. "/hook.lua", [[
+return {
+    on_filter = function(cands, ctx)
+        nova.tree.add_alts(ctx, 1, {
+            { text = "写\t会\n回\031星鱼\127", from = 0, to = 4 },
+        })
+        return nil
+    end,
+}
+]])
+    ctx.input = "xxhv"
+    ctx:set_property("nova_tree", "0a0\t0\t4\txxhv\t谢惠\31")
+    ctx:set_property("nova_hooks", p_utf8 .. "/\n")
+    ctx:set_property("nova_plugins_gen", "utf8_clean_1")
+    hooks.filter.func(stream({ Candidate("sentence", 0, 4, "谢惠") }), env)
+    local utf8_tree = ctx:get_property("nova_tree") or ""
+    if prev_ctype then os.setlocale(prev_ctype, "ctype") end
+    check(utf8_tree:find("\t写会回星鱼\031\0314\0310", 1, true) ~= nil,
+        "add_alts preserves UTF-8 bytes 0x80..0x9F under UTF-8 locale (" .. tostring(utf8_loc) .. ")")
 end
 
 hooks.processor.fini(env)

@@ -38,7 +38,7 @@ end
 local function valid(code, text)
     return type(code) == "string" and type(text) == "string" and code:match("^%l+$") ~= nil and #code % 2 == 0
         and #code >= MIN_SYLLABLES * 2 and #code <= MAX_SYLLABLES * 2
-        and not text:find("[%c]") and utf8.len(text) == #code / 2
+        and not text:find("[\0-\31\127]") and utf8.len(text) == #code / 2
 end
 
 -- file.entries 按最近一次手动选的先后，每选一次移到末尾。

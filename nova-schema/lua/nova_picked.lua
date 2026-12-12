@@ -14,7 +14,7 @@ local set = {}  -- file.entries 里的词
 
 local function valid(text)
     local count = utf8.len(text)
-    return count and count >= 2 and not text:find("[%c]")
+    return count and count >= 2 and not text:find("[\0-\31\127]")
 end
 
 -- file.entries 是词，按记的先后，每记一次移到末尾。

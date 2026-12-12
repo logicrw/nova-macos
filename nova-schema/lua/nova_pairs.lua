@@ -30,7 +30,7 @@ local MAX_ENTRIES = 2000  -- 超过时丢掉最久没用的
 local by_code = {}  -- by_code[编码] = 最新的文字
 
 local function valid(code, text)
-    return code:match("^[a-z][a-z][a-z][a-z]$") ~= nil and utf8.len(text) == 2 and not text:find("[%c]")
+    return code:match("^[a-z][a-z][a-z][a-z]$") ~= nil and utf8.len(text) == 2 and not text:find("[\0-\31\127]")
 end
 
 -- file.entries 按先后，每记一次（或选一次）移到末尾。
