@@ -169,6 +169,17 @@ local function shift_properties(ctx, at, removed, inserted, aux, tail_only)
     end
 end
 
+-- 退格、Delete 删空了当前分句：只清这一句。ctx:clear() 连标点暂存的前文（nova_pending_prefix）一起清，
+-- 打错一个字母退格就丢掉前面整段（nova-windows#37）。有暂存时只把输入置空，前文和暂存的撤回记录都留着，
+-- 再退格由 nova_pending_punctuation 撤回上一次暂存；没有暂存时照旧 ctx:clear()，和不开插件时一样。
+local function clear_clause(ctx)
+    if (ctx:get_property("nova_pending_prefix") or "") ~= "" then
+        ctx.input = ""
+    else
+        ctx:clear()
+    end
+end
+
 -- 在光标处插入 text，或删去光标前（before=true）/后的一个字母。只处理光标不在末尾的情形。
 local function insert_at_cursor(ctx, text)
     local input, cursor = ctx.input, cursor_of(ctx)
@@ -187,7 +198,7 @@ local function delete_at_cursor(ctx, before)
     ctx:set_property("nova_cursor", tostring(at))
     ctx:set_property("nova_qp_caret", "")
     ctx:set_property("nova_alt_page", "")
-    if #input == 1 then ctx:clear() return end
+    if #input == 1 then clear_clause(ctx) return end
     ctx.input = input:sub(1, at) .. input:sub(at + 2)
 end
 
@@ -962,7 +973,7 @@ end
 -- 把输入在 at 处的 removed 个字母换成 text，光标停在 caret（到了末尾就取消焦点）。
 local function splice(ctx, at, removed, text, caret)
     local input = ctx.input
-    if removed >= #input and text == "" then ctx:clear() return end
+    if removed >= #input and text == "" then clear_clause(ctx) return end
     shift_properties(ctx, at, removed, #text)
     ctx:set_property("nova_qp_caret", "")
     ctx:set_property("nova_alt_page", "")
@@ -1234,5 +1245,5 @@ local function func(key, env)
 end
 
 -- events 只给测试用：从 ctx 和词块树组装学词的事件记录，见 nova_learn_policy 的文件头。
-return { init = init, func = func, fini = fini, replace_input = replace_input,
+return { init = init, func = func, fini = fini, replace_input = replace_input, clear_clause = clear_clause,
          events = { commit = commit_event, alternative = alternative_event, replace = replace_event, delete = delete_event } }

@@ -3,6 +3,7 @@
 #   1. 插件不开：「你好」+ 逗号的上屏与没合入前一样，不留暂存前文；
 #   2. 打开：nihk , nihk ! 空格 -> 一次上屏「你好，你好！」，中途不上屏；
 #   3. 只剩暂存时退格撤回上一次暂存，回到「nihk」继续改；Esc 全部清掉、不上屏；
+#      全拼 / 小鹤退格删空当前分句时只删这一句，暂存前文保留（nova-windows#37）；
 #   4. 有暂存时切英文（ascii_mode），暂存内容照常上屏，不丢。
 # 不碰 ~/Library/NovaSquirrel，独立临时目录，退出即清理。
 set -euo pipefail
@@ -95,6 +96,45 @@ int main(int argc, char** argv) {
   key(0xff1b);
   expect("esc_prefix_cleared", prop("nova_pending_prefix"), "");
   expect("esc_no_commit", commits, "");
+  // 3c. 全拼：退格删空当前分句只删这一句，不动暂存前文（nova-windows#37）；再退格才撤回暂存。
+  //     上屏应和没打错（直接 nihao,ma 空格）时完全一样。
+  reset(dir.c_str(), "6");
+  api->set_option(sid, "zrm", False);
+  api->set_option(sid, "quanpin", True);
+  api->set_property(sid, "nova_layout", "quanpin");
+  keys("nihao,ma");
+  key(' ');
+  const std::string qp_direct = commits;
+  expect("qp_direct_has_prefix", qp_direct.substr(0, std::strlen("你好，")), "你好，");
+  reset(dir.c_str(), "6b");
+  api->set_option(sid, "zrm", False);
+  api->set_option(sid, "quanpin", True);
+  api->set_property(sid, "nova_layout", "quanpin");
+  keys("nihao,w");
+  key(0xff08);
+  expect("qp_bs_keeps_prefix", prop("nova_pending_prefix"), "你好，");
+  expect("qp_bs_input_empty", input(), "");
+  keys("ma");
+  key(' ');
+  expect("qp_bs_commit_same_as_direct", commits, qp_direct);
+  reset(dir.c_str(), "7");
+  api->set_option(sid, "zrm", False);
+  api->set_option(sid, "quanpin", True);
+  api->set_property(sid, "nova_layout", "quanpin");
+  keys("nihao,w");
+  key(0xff08);
+  key(0xff08);
+  expect("qp_bs2_prefix_popped", prop("nova_pending_prefix"), "");
+  expect("qp_bs2_raw_restored", prop("nova_qp_raw"), "nihao");
+  expect("qp_bs2_no_commit", commits, "");
+  // 3d. 别家双拼（小鹤；微软、搜狗同一条路径）：同样只删当前分句。
+  reset(dir.c_str(), "9");
+  api->set_option(sid, "zrm", False);
+  api->set_property(sid, "nova_layout", "flypy");
+  keys("nihc,w");
+  key(0xff08);
+  expect("flypy_bs_keeps_prefix", prop("nova_pending_prefix"), "你好，");
+  expect("flypy_bs_input_empty", input(), "");
 
   // 4. 切英文：暂存照常上屏。
   reset(dir.c_str(), "5");

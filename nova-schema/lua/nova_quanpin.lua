@@ -978,7 +978,7 @@ local function apply(env, ctx, units, raw_cursor)
     if is_special(ctx, raw) and not valid_o_syl then units = { { raw = raw, code = raw, kind = "x" } } end
     if raw == "" then
         env.units, env.code = {}, ""
-        ctx:clear()
+        tree_keys.clear_clause(ctx)
         return
     end
     local old, new = ctx.input, concat(units, "code")
@@ -1217,7 +1217,7 @@ local function func(key, env)
             if not from then return 1 end
         end
         if from >= to then return 1 end
-        if from == 0 and to >= raw_length then ctx:clear() return 1 end
+        if from == 0 and to >= raw_length then tree_keys.clear_clause(ctx) return 1 end
         edit(env, ctx, from, to - from, "", to >= raw_length)
         return 1
     end
