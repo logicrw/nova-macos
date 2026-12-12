@@ -289,6 +289,8 @@ enum NovaOptions {
             ("nova_lm_reranker", lmReranker),
             ("nova_lm_reranker_weight", lmRerankerWeight),
             ("nova_overview_mode", overviewMode),
+            ("nova_lm_input_style", inputStyle),
+            ("nova_lm_auto_fix", String(autoFixChars)),
             ("nova_plugins_gen", String(NovaPluginStore.generation))]
   }
 }
@@ -475,6 +477,7 @@ private final class NovaOptionsPane: NovaSettingsPane {
   private static let coreToggleIDs: Set<String> = ["full_shape", "ascii_punct", "english"]
   private var boxes = [(id: String, button: NSButton)]()
   private let frontend = NovaFrontendSection()
+  private let inputStyle = NovaInputStyleSection()
   private var observer: NSObjectProtocol?
 
   override func build() {
@@ -484,6 +487,9 @@ private final class NovaOptionsPane: NovaSettingsPane {
       stack.addArrangedSubview(box)
       boxes.append((id, box))
     }
+    stack.addFullWidth(NovaUI.separator())
+    stack.addFullWidth(inputStyle)
+    inputStyle.onResize = { [weak self] in self?.refit() }
     stack.addFullWidth(NovaUI.separator())
     stack.addFullWidth(frontend)
     stack.addArrangedSubview(NovaUI.label("中英切换：单按 Shift。", color: .secondaryLabelColor))
@@ -509,6 +515,7 @@ private final class NovaOptionsPane: NovaSettingsPane {
   private func refresh() {
     for box in boxes { box.button.state = NovaOptions.toggle(box.id) ? .on : .off }
     frontend.refresh()
+    inputStyle.refresh()
   }
 }
 
@@ -518,15 +525,16 @@ private final class NovaHelpPane: NovaSettingsPane {
   private let sections: [(String, [(String, String)])] = [
     ("打字", [
       ("整句", "连着打，空格整句上屏。输入框里是首选整句，面板里是原始字母。"),
-      ("没打完的音节", "全拼在设置 → 选项打开「全拼补全」后，可以只打一半：m、muq、zhon 都出候选，空格直接上屏补全结果。"),
-      ("双拼简拼", "双拼在设置 → 选项打开「双拼简拼」后，单打一个声母也出字：l 出「了」，小鹤 iifjl 出「吃饭了」。再打一个键就变回完整音节。"),
-      ("模糊音", "全拼支持平翘舌、前后鼻音、n/l、f/h、r/l，在设置 → 选项里可以打开。"),
+      ("整句输入风格", "设置 → 选项里选。「一边输一边选」（默认）：模型照样看整句，但后面接着打字时只自动改最近几个字（「自动改字范围」，默认 2 个字），更早的字不再变，模型有不同看法时只标橙；「输入完再选」：每按一个键模型都可以改整句。"),
+      ("没打完的字母", "末尾没打完的音节先不参与整句，前面的词不会跟着闪；打完再一起算。"),
+      ("双拼简拼", "插件中心装「双拼简拼」：只打声母也出词（wm 出「我们」），放在备选里，首选不变。装「双拼简拼混输」：声母可以直接混在整句里打（小鹤：avwm 出「按照我们」，句末 tadcl 出「他到了」）。装「双拼单键出字」：只打一个字母也出字（a 出「啊」）。"),
+      ("模糊音", "插件中心装「普通话常见模糊音」「南方模糊音」或「川渝模糊音」：平翘舌、前后鼻音、n/l 互通，川渝版另有 f/h。全拼和所有双拼都能用。"),
       ("中英切换", "单按 Shift。以大写字母开头直接打英文。"),
       ("邮箱、网址", "照常打 abc@qq.com、www.x.cn，整段原样上屏。")
     ]),
     ("改错", [
-      ("橙色、紫色的词", "紫色是 Nova 替你改过的词，橙色多是打错了键。备选在下面，按数字改；; 等于 1。"),
-      ("最后一个词的备选", "在设置 → 选项打开「始终列出最后一个词的备选」后，正在打的最后一个词下面总有备选，数字键选它；这时橙色、紫色的词不再列备选，按 Tab 移过去改。"),
+      ("橙色、紫色的词", "紫色是 Nova 结合上下文改过的词；橙色是没把握的词，多是打错了键，或在「一边输一边选」下模型对已显示的字有了不同看法。备选在下面，按数字改；; 等于 1。"),
+      ("最后一个词的备选", "插件中心装「最后一个词常显备选」后，正在打的最后一个词下面一直列出同音词，按数字键直接换，不用先按 Tab。"),
       ("移到某个词", "←/→ 逐个字母，⌥←/⌥→ 按音节跳，Tab 往后跳一个词，Shift+Tab 往前。焦点词是黄底。这些键可以在「选项」里换。"),
       ("换焦点词", "↓/↑ 换成下一个、上一个备选；-/= 或滚轮翻页。"),
       ("切分错了", "焦点词上按 [ 让出最后一个字给右边，按 ] 把右边第一个字并进来（可在「选项」里换成 , .）。"),
@@ -554,7 +562,7 @@ private final class NovaHelpPane: NovaSettingsPane {
     ]),
     ("颜色", [
       ("蓝", "有把握"),
-      ("橙", "没把握，多在打错键时出现"),
+      ("橙", "没把握：多是打错了键，或模型对已显示的字有不同看法"),
       ("紫", "Nova 结合上下文改过的词，值得看一眼"),
       ("绿", "你选过的词，还能再改"),
       ("黄底", "当前焦点")

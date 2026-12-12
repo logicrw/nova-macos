@@ -711,6 +711,8 @@ top g_not_back_restart 跟刘蓉说
 EOF
 
 # H. 选过的照旧记：树里逐字选出刘荣（标记 1）上屏，同一段上文里再打 跟+lqrs+说 出「跟刘荣说」；学到以后再打 lqrs
+#    （一边输一边选时，打到「说」之前显示的「根」不再被改掉，只标橙、备选里有「跟」，所以默认风格下只查「刘荣」学到了、
+#    「跟」在；输入完再选时首选照旧是「跟刘荣说」。）
 #    空格上屏（块是学到的词，标记 w）又记一次；整段选的备选星雨（xyyu 的备选 3，走 ctx:select，nova_lm_chosen）；
 #    词表内的词空格上屏；辅助码选出的「刘融」（lqDrsI，两块都是 x）。重启后记忆里都有（刘荣记了两次是 3）。
 run_case H "$TMP/user-h" << 'EOF'
@@ -718,8 +720,14 @@ reset
 keys lqrs{home}{tab}[22{space}
 commit h_tree_pick 刘荣
 keys gflqrsuo
+has h_same_context_word 刘荣
+has h_same_context_gen 跟
+keys {esc}
+set nova_lm_input_style pick_at_end
+keys gflqrsuo
 top h_same_context 跟刘荣说
 keys {esc}
+set nova_lm_input_style
 reset
 keys lqrs{space}
 commit h_learned_block 刘荣
