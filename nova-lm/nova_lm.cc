@@ -3508,7 +3508,12 @@ class NovaLmFilter : public rime::Filter {
     const int PROT_SLOTS = 4;
     const int MAX_GRAFTS = 20;
     const bool is_ultra = m.lm.d_model() > 1024;
-    const float EOS_W = is_ultra ? 0.70f : 0.55f;
+    // End-of-sentence weight, halved from 0.55 (Large) / 0.70 (Ultra). The full weight lets the tail of a half-typed
+    // sentence pull earlier, already displayed characters into a different reading. On eval1 (sentence by sentence,
+    // end style) halving cut changes of characters four or more positions back from 860 to 729 (Large) and 831 to 652
+    // (Ultra); whole-sentence accuracy moved -5 / -1 sentences (not significant). Quarter or zero starts to cost
+    // sentence-final accuracy.
+    const float EOS_W = is_ultra ? 0.35f : 0.275f;
     const float W_RD = is_ultra ? 0.80f : 0.85f;
     const float W_LEX = 0.06f;
     const float W_NW = is_ultra ? 0.00f : 0.20f;
