@@ -1,8 +1,8 @@
 #!/bin/bash
 # 聚焦选词后焦点挪到下一块（nova_tree_keys 的 choose + nova_sentences 的 nova_focus_next）实机回放：
-#   1. Tab 聚焦第一块，数字键选一个整块备选：焦点落在右边下一块的块尾（按重新解码后的新树），整块选中；
+#   1. Home + Tab 聚焦第一块（不从标橙块起跳：一边输一边选时开头的块可能标橙，单按 Tab 会从它右边一块开始），数字键选一个整块备选：焦点落在右边下一块的块尾（按重新解码后的新树），整块选中；
 #   2. 再 Tab 到最后一块选词：退出焦点（光标回到末尾）；
-#   3. 聚焦不改块的文字：Tab 聚焦前后各块的字一样；切词（qxciqi）选「切」「词」后焦点跳到最后一块，仍是模型选的「器」
+#   3. 聚焦不改块的文字：Tab 聚焦前后各块的字一样；切词（qxciqi，首选「切瓷器」）Tab 到「瓷器」、[ 拆开选「词」后焦点跳到最后一块，仍是模型选的「器」
 #      （以前聚焦的块模型不管，退回解码器的「其」）。
 # 不碰 ~/Library/NovaSquirrel，独立临时目录，退出即清理。
 set -euo pipefail
@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
     api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1");
     for (const char* s = in; *s; ++s) key((unsigned char)*s);
     t0 = tree();
-    key(0xff09);  // Tab：聚焦第一块
+    key(0xff50); key(0xff09);  // Home + Tab：聚焦第一块
     pick = 0;
     for (auto& b : tree()) if (b.flags.find('f') != std::string::npos) {
       for (size_t i = 0; i < b.alts.size() && i < 9; ++i) if (b.alts[i].to == b.to && b.alts[i].from == b.from) { pick = (int)i + 1; break; }
@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
   }
   api->clear_composition(sid); api->set_property(sid, "nova_lm_reset", "1");
   for (const char* s = "qxciqi"; *s; ++s) key((unsigned char)*s);
-  key(0xff50); key(0xff09); key('1'); key('['); key('3');
+  key(0xff50); key(0xff09); key(0xff09); key('['); key('3');
   auto t3 = tree();
   std::string focused_text;
   for (auto& b : t3) if (b.flags.find('f') != std::string::npos) focused_text = b.text;

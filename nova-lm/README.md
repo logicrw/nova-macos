@@ -5,6 +5,7 @@ librime 滤镜 `nova_lm_filter`，接在 `lua_filter@*nova_sentences` 后面。�
 做法和评测数字见 `nova_lm.cc` 开头的注释。
 
 `nova_lm/repick: true` 时，GPT-2 还会直接改首选：某块另一种写法的份额更大，就换成那种写法。
+逐字模型（Nova-1、Lite）取整句里分数最高的那句，各块照它改；句末最后一块若是词表真词，仍不让词表外的散字改写它，只有该块份额低于 `tail_release_conf`（0.02）且改写后写法的份额高于 `tail_release_alt`（0.85）时才放开。
 `nova_sentences` 冻结的块（树里的 `s` 标记：学到的切分、输入没变时原样保留的树）和用户选过的块不换；打过去但没选的词不冻结，每一键都可以重选。默认开；开了以后剩下的错很少再标橙，
 想多看到橙色提示就在 `nova.schema.yaml` 里改成 `false`。
 

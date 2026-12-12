@@ -165,6 +165,12 @@ nova_lm:
   enabled: true
   repick: true
   repick_tau: 0.2
+  # 逐字模型（Nova-1、Lite）重选时取整句里分数最高的那句，各块照它改（不再逐块按 repick_tau 判断）。
+  # 句末最后一块若是词表里的真词，仍不让词表外的散字改写它（「把」+「归档」不能被改成「鬼当」），
+  # 只有该块自己的份额低于 tail_release_conf、且改写后那种写法的份额高于 tail_release_alt 时才放开
+  # （贱人 -> 见人 这类模型几乎确定的情形）。Large / Ultra 等 bpe_v3 模型不受这两项影响。
+  tail_release_conf: 0.02
+  tail_release_alt: 0.85
   # 没有上文时（刚切换焦点、空闲超时清空后，或从没上屏过），整段少于这么多音节就不重选首选（单字、双字词交给
   # 词库和用户词库，照常标橙给备选）。有上文时照常重选：接着上文打的单字、双字，靠上文重选准得多。设成 0 或 1 恢复全部重选。
   repick_min_syllables: 3

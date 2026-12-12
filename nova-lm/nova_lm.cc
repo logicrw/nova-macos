@@ -18,9 +18,15 @@
 // The tree of scored prefixes lives in a KV cache (tree_lm.h), so each keystroke runs only the
 // prefixes it adds. The context is run once, when text is committed.
 //
-// With `repick` on, a block GPT-2 would write differently (its share is below `repick_tau` and
-// another text has a larger share) takes that text: the first candidate and the tree change, and
-// the decoder's text becomes the alternative. Blocks nova_sentences froze (s flag) and blocks the
+// With `repick` on, a block GPT-2 would write differently takes that text: the first candidate and the
+// tree change, and the decoder's text becomes the alternative. On the character-level path (Nova-1, Lite)
+// the highest-scoring whole sentence of the same length is the writing every block takes (repick_tau
+// is then used only by the reranker's Stage-1 reference sentence). On eval0 (1435 sentences) this takes sentences right typed through
+// from 81.25% to 83.48%, and key by key from 78.75% to 80.42%. The sentence's last block, when it is a
+// real lexicon word, still stays against an out-of-lexicon rewriting (the beam can stitch scatter such as
+// 鬼当 before 按钮 is typed) unless the model is nearly sure: its share is below `tail_release_conf`
+// (0.02) and the rewriting's share above `tail_release_alt` (0.85); 归档 after 把 (0.058 against 0.713)
+// stays. 的/地/得 keep the decision below, frozen blocks stay unless NOVA_REPICK_FROZEN. Blocks nova_sentences froze (s flag) and blocks the
 // user chose stay as they are, and so do blocks whose text the user picked before (w flag, nova_picked.lua:
 // nova-macos#19) and blocks with an abbreviated syllable (full-pinyin `nh`, see
 // kWildcard); they are still marked orange and keep GPT-2's alternative. Off unless nova_lm/repick is set; nova.schema.yaml turns it on.
@@ -67,12 +73,12 @@
 // Schema options (all under nova_lm/): enabled, model (GGUF, relative to the user or shared data
 // directory), charmap (`code \t chars` per line), rare (`rare_share \t x` first, then
 // `code \t character \t share` per reading, see score()), reading_weight, tau, sentences, beam,
-// threads, context, drop_orange_context, repick, repick_tau, entity, entity_threshold, debug.
+// threads, context, drop_orange_context, repick, repick_tau, tail_release_conf, tail_release_alt, entity, entity_threshold, debug.
 // With debug on, property nova_lm holds the time this filter took and every block's share, and
 // a test can set property nova_lm_history to replace the committed text ("-" for none); the
 // environment then overrides the schema: NOVA_REPICK=<repick_tau> turns repick on,
 // NOVA_REPICK_FROZEN=1 lets it change frozen blocks too, NOVA_READING=<reading_weight>, and
-// NOVA_DE_MARGIN=<toward 地/得>[,<toward 的>] (negative leaves 的/地/得 alone), NOVA_ENTITY=<entity_threshold>
+// NOVA_TAIL_RELEASE=<tail_release_conf>[,<tail_release_alt>], NOVA_DE_MARGIN=<toward 地/得>[,<toward 的>] (negative leaves 的/地/得 alone), NOVA_ENTITY=<entity_threshold>
 // turns entity on (NOVA_ENT_DUMP=<file> appends the head's probabilities per final first choice).
 //
 // Entity (off by default; needs a model with the entity head, else it stays off): person and place names as one
@@ -909,6 +915,8 @@ class NovaLmFilter : public rime::Filter {
       config->GetBool("nova_lm/drop_orange_context", &drop_orange_);
       config->GetBool("nova_lm/repick", &repick_);
       config->GetDouble("nova_lm/repick_tau", &repick_tau_);
+      config->GetDouble("nova_lm/tail_release_conf", &tail_release_conf_);
+      config->GetDouble("nova_lm/tail_release_alt", &tail_release_alt_);
       config->GetInt("nova_lm/repick_min_syllables", &repick_min_syllables_);
       if (repick_min_syllables_ < 0) repick_min_syllables_ = 0;
       config->GetDouble("nova_lm/reading_weight", &reading_w_);
@@ -933,6 +941,10 @@ class NovaLmFilter : public rime::Filter {
         repick_tau_ = atof(e);
       }
       repick_frozen_ = getenv("NOVA_REPICK_FROZEN") != nullptr;
+      if (const char *e = getenv("NOVA_TAIL_RELEASE")) {  // <conf>[,<alt>]
+        tail_release_conf_ = atof(e);
+        if (const char *comma = strchr(e, ',')) tail_release_alt_ = atof(comma + 1);
+      }
       if (const char *e = getenv("NOVA_ENTITY")) {  // <threshold>: merge person and place names into one block
         entity_ = true;
         entity_thr_ = atof(e);
@@ -4702,8 +4714,38 @@ class NovaLmFilter : public rime::Filter {
     };
     const bool has_rr_map = rr_applied && rr_winner.size() == top.size();
     const bool has_bpe_map = !has_rr_map && bpe_applied && bpe_winner.size() == top.size();
-    const bool has_map = has_rr_map || has_bpe_map;
-    const u32string &map_winner = has_rr_map ? rr_winner : bpe_winner;
+    // Character-level path (no reranker winner, no bpe_v3 winner): the highest-scoring whole sentence of the same
+    // length wins, block by block, instead of judging every block by its own share (repick_tau). A block's share
+    // splits over the many near-equal writings of the blocks around it, so a share-based test left right answers
+    // unchanged (贱人 -> 见人, 知道 -> 之道, 器具 -> 齐聚: the model's share close to 1 for the sentence).
+    u32string seg_winner;
+    if (!rr_applied && !bpe_applied && can_repick) {
+      // Blocks the sentence may not rewrite (picked, aux-code, abbreviated, user-picked, frozen unless repick_frozen_):
+      // only sentences that keep their text there compete, else those blocks would stay while the rest follows a
+      // sentence that wrote them differently, and the two halves would not fit together.
+      vector<std::pair<size_t, size_t>> pinned;
+      for (const auto &blk : blocks)
+        if (blk.chosen || blk.aux || blk.abbr || blk.user || (blk.frozen && !repick_frozen_)) pinned.emplace_back(blk.a, blk.b);
+      float bv = -INFINITY;
+      for (const auto &[s, v] : scored) {
+        if (s.size() != top.size() || v <= bv) continue;
+        bool same = true;
+        for (const auto &[pa, pb] : pinned)
+          if (norm(s.substr(pa, pb - pa)) != norm(top.substr(pa, pb - pa))) {
+            same = false;
+            break;
+          }
+        if (!same) continue;
+        bv = v;
+        seg_winner = s;
+      }
+      // `top` already carries the 的/地/得 decision (recent, de_margin_): the sentence maximum must not undo it.
+      for (size_t k = 0; k < seg_winner.size(); k++)
+        if (is_de(top[k]) && is_de(seg_winner[k])) seg_winner[k] = top[k];
+    }
+    const bool has_seg_map = !seg_winner.empty() && seg_winner.size() == top.size();
+    const bool has_map = has_rr_map || has_bpe_map || has_seg_map;
+    const u32string &map_winner = has_rr_map ? rr_winner : (has_bpe_map ? bpe_winner : seg_winner);
     for (auto &blk : blocks) {
       if (blk.chosen) continue;
       if (blk.de) retext(blk, top.substr(blk.a, blk.b - blk.a));
@@ -4721,7 +4763,11 @@ class NovaLmFilter : public rime::Filter {
       // context is typed. The bpe_v3 winner comes from a word-level search with lexicon jumps, so it is trusted at the
       // tail too: on nova-eval eval1 the guard only cost Large/Ultra 1-2% (句末「资料时」 kept as 「资料室」), and the
       // 把+gvdh / gvdhrfkj / tlih cases give the same results with or without it.
-      const bool tail_real_word_guard = is_tail && real_to_scatter && !has_bpe_map;
+      // On the character-level whole-sentence path the guard lets go when the model is nearly sure: the block's own
+      // share is under tail_release_conf_ and the other writing's share is over tail_release_alt_ (归档 after 把 has
+      // 0.058 against 鬼当 0.713 and stays; 贱人 -> 见人 has a share near 1 for the other writing).
+      const bool tail_released = has_seg_map && blk.conf < tail_release_conf_ && alt_mass > tail_release_alt_;
+      const bool tail_real_word_guard = is_tail && real_to_scatter && !has_bpe_map && !tail_released;
       // Non-tail real lexicon words (e.g. 任意) may still be overwritten by out-of-lexicon scatter
       // when right context overwhelmingly demands it (e.g. 把鬼当人看), or when full-sentence MAP has verified right context.
       const bool mid_scatter_guard = !is_tail && real_to_scatter &&
@@ -4736,7 +4782,8 @@ class NovaLmFilter : public rime::Filter {
       // choosing one) must not flip its text back to the decoder's (器 -> 其). Its paged alternatives still come from
       // nova_sentences unchanged (see the blk.focus branch below); blocks the user chose stay protected (chosen).
       // The bpe_v3 winner leaves frozen blocks alone (run_bpe_v3 pins them); the reranker winner may rewrite them, it
-      // runs at idle when the Lua side has frozen every block of an unchanged input.
+      // runs at idle when the Lua side has frozen every block of an unchanged input. The whole-sentence winner of the
+      // character-level path leaves them alone like the per-block path, unless repick_frozen_ (its candidates agree with `top` there).
       if (has_map) {
         if (can_repick && !blk.aux && !blk.abbr && (!blk.user || user_soft_override) &&
             (!blk.frozen || repick_frozen_ || has_rr_map) &&
@@ -5071,6 +5118,9 @@ class NovaLmFilter : public rime::Filter {
   bool drop_orange_ = true;  // nova_lm/drop_orange_context
   bool repick_ = false, repick_frozen_ = false;
   double repick_tau_ = 0.2, base_repick_tau_ = 0.2;
+  // Sentence tail of the character-level path: a real lexicon word at the end is kept against an out-of-lexicon
+  // rewriting unless its share is below tail_release_conf_ and the rewriting's share is above tail_release_alt_.
+  double tail_release_conf_ = 0.02, tail_release_alt_ = 0.85;
   const Model *last_model_ptr_ = nullptr;
   int repick_min_syllables_ = 3;
   bool entity_ = false;  // nova_lm/entity: merge person and place names, needs a model with the entity head
