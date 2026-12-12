@@ -4341,6 +4341,9 @@ class NovaLmFilter : public rime::Filter {
             made.push_back(make(lo, hi));
             lo = hi;
           }
+        // A word may start inside this group and end in a block that did not take the cut (hi > gh, skipped above):
+        // keep the leftover characters as one block so the tree still covers every character of the top sentence.
+        if (lo < gh) made.push_back(make(lo, gh));
         i = k;
       }
       const size_t count = made.size();
